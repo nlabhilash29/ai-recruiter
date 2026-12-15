@@ -39,6 +39,7 @@ from settings import (
     ELEVENLABS_API_KEY,
     ELEVENLABS_MODEL_ID,
     ELEVENLABS_VOICE_ID,
+    GROQ_API_KEY,
     OPENAI_API_KEY,
     ai_stub_enabled,
     missing_ai_keys,
@@ -973,7 +974,9 @@ async def get_interview_results(
 @app.get("/interview/{interview_id}/session")
 async def get_candidate_session(interview_id: str, db: Session = Depends(get_db)):
     interview = _get_interview_or_404(db, interview_id)
-    return _candidate_view(interview)
+    # The candidate page refetches this after every answer. A cached copy would
+    # still name question 1, and the interview would listen to that question again.
+    return JSONResponse(content=_candidate_view(interview), headers={"Cache-Control": "no-store"})
 
 
 @app.post("/interview/{interview_id}/candidate")
@@ -1677,23 +1680,39 @@ async def transcribe_audio_bytes(content: bytes, filename: str = "answer.webm", 
         return text
 
 
-async def _transcribe_audio_bytes(content: bytes, filename: str = "answer.webm", content_type: str = "") -> str:
-    if ai_stub_enabled():
-        return (
-            "I led the work to build an AI interview product. I broke the problem into transcription, "
-            "scoring, and a clear candidate experience, and I checked the result against real interviews."
-        )
-    if not OPENAI_API_KEY:
-        raise HTTPException(status_code=503, detail="OPENAI_API_KEY is not configured")
+OPENAI_TRANSCRIBE_URL = "https://api.openai.com/v1/audio/transcriptions"
+GROQ_TRANSCRIBE_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+GROQ_WHISPER_MODEL = "whisper-large-v3-turbo"
+_STUB_TRANSCRIPT = (
+    "I led the work to build an AI interview product. I broke the problem into transcription, "
+    "scoring, and a clear candidate experience, and I checked the result against real interviews."
+)
+
+
+def _transcript_text(body: str) -> str:
+    """Plain text, or the text field when a provider returns JSON anyway."""
+    raw = (body or "").strip()
+    if raw.startswith("{"):
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict) and isinstance(payload.get("text"), str):
+            return payload["text"].strip()
+        return ""
+    return raw
+
+
+def _transcription_request(url: str, api_key: str, content: bytes, filename: str, content_type: str, model: str):
     extension = audio_extension(content, filename, content_type)
     temp_file_path = f"temp_{uuid.uuid4()}.{extension}"
     try:
         with open(temp_file_path, "wb") as temp_file:
             temp_file.write(content)
         with open(temp_file_path, "rb") as audio_file:
-            response = requests.post(
-                "https://api.openai.com/v1/audio/transcriptions",
-                headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
+            return requests.post(
+                url,
+                headers={"Authorization": f"Bearer {api_key}"},
                 files={
                     "file": (
                         os.path.basename(temp_file_path),
@@ -1701,37 +1720,106 @@ async def _transcribe_audio_bytes(content: bytes, filename: str = "answer.webm",
                         audio_media_type(extension),
                     )
                 },
-                data={"model": "whisper-1", "response_format": "text", "language": "en"},
+                data={"model": model, "response_format": "text", "language": "en"},
                 timeout=90,
             )
-        if response.status_code == 200:
-            transcription = (response.text or "").strip()
-            if not transcription:
-                raise HTTPException(status_code=502, detail="The transcription service returned an empty transcript. Please try again.")
-            return transcription
-        logger.error("Whisper error %s: %s", response.status_code, response.text[:500])
-        if response.status_code in (401, 403):
-            raise HTTPException(
-                status_code=502,
-                detail="The transcription service is having trouble right now. Please try again in a moment.",
-            )
-        if response.status_code == 429:
-            raise HTTPException(status_code=429, detail="The transcription service is busy right now. Please wait a moment and try again.")
-        raise HTTPException(
-            status_code=502,
-            detail="The transcription service is having trouble right now. Please try again in a moment.",
-        )
-    except HTTPException:
-        raise
-    except requests.Timeout as exc:
-        logger.error("Transcription timed out: %s", exc)
-        raise HTTPException(status_code=504, detail="Transcription timed out. Please try again.")
-    except requests.RequestException as exc:
-        logger.error("Transcription network error: %s", exc)
-        raise HTTPException(status_code=502, detail="The transcription service could not be reached. Please try again.")
     finally:
         if os.path.exists(temp_file_path):
             os.remove(temp_file_path)
+
+
+def _transcription_failure(status_code: int) -> HTTPException:
+    if status_code == 429:
+        return HTTPException(
+            status_code=429,
+            detail="The transcription service is busy right now. Please wait a moment and try again.",
+        )
+    if status_code in (401, 403):
+        return HTTPException(
+            status_code=502,
+            detail="The transcription service rejected the API key. Please try again in a moment.",
+        )
+    return HTTPException(
+        status_code=502,
+        detail="The transcription service is having trouble right now. Please try again in a moment.",
+    )
+
+
+def _transcribe_with(url: str, api_key: str, content: bytes, filename: str, content_type: str, model: str, provider: str):
+    """Returns (transcript, failure). failure is None, an HTTPException, or 'auth'/'timeout'/'network'."""
+    try:
+        response = _transcription_request(url, api_key, content, filename, content_type, model)
+    except requests.Timeout:
+        logger.error("%s transcription timed out", provider)
+        return "", "timeout"
+    except requests.RequestException as exc:
+        logger.error("%s transcription network error: %s", provider, exc.__class__.__name__)
+        return "", "network"
+    if response.status_code == 200:
+        text = _transcript_text(response.text or "")
+        if not text:
+            return "", HTTPException(
+                status_code=502,
+                detail="The transcription service returned an empty transcript. Please try again.",
+            )
+        return text, None
+    logger.error("%s transcription error %s: %s", provider, response.status_code, (response.text or "")[:200])
+    if response.status_code == 429:
+        return "", "busy"
+    if response.status_code in (401, 403):
+        return "", "auth"
+    return "", _transcription_failure(response.status_code)
+
+
+def _raise_transcription_fallback(failure) -> None:
+    if isinstance(failure, HTTPException):
+        raise failure
+    if failure == "timeout":
+        raise HTTPException(status_code=504, detail="Transcription timed out. Please try again.")
+    if failure == "network":
+        raise HTTPException(status_code=502, detail="The transcription service could not be reached. Please try again.")
+    if failure == "busy":
+        raise _transcription_failure(429)
+    raise _transcription_failure(401)
+
+
+async def _transcribe_audio_bytes(content: bytes, filename: str = "answer.webm", content_type: str = "") -> str:
+    if ai_stub_enabled():
+        return _STUB_TRANSCRIPT
+    if not OPENAI_API_KEY and not GROQ_API_KEY:
+        raise HTTPException(status_code=503, detail="OPENAI_API_KEY is not configured")
+
+    failure = "auth"
+    if OPENAI_API_KEY:
+        text, failure = _transcribe_with(
+            OPENAI_TRANSCRIBE_URL,
+            OPENAI_API_KEY,
+            content,
+            filename,
+            content_type,
+            "whisper-1",
+            "OpenAI",
+        )
+        if text:
+            return text
+        if isinstance(failure, HTTPException):
+            raise failure
+        if GROQ_API_KEY:
+            logger.error("OpenAI transcription failed (%s); trying Groq whisper-large-v3-turbo", failure)
+
+    if GROQ_API_KEY:
+        text, failure = _transcribe_with(
+            GROQ_TRANSCRIBE_URL,
+            GROQ_API_KEY,
+            content,
+            filename,
+            content_type,
+            GROQ_WHISPER_MODEL,
+            "Groq",
+        )
+        if text:
+            return text
+    _raise_transcription_fallback(failure)
 
 
 def text_to_speech(text: str) -> bytes:

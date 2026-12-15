@@ -1,4 +1,4 @@
-import { createTurnController } from "./interviewTurn";
+import { createTurnController, recoverFromUploadError } from "./interviewTurn";
 
 test("silence after playback uploads once and the next question plays once", () => {
   const turn = createTurnController();
@@ -26,4 +26,18 @@ test("a missed answer replays the question once, then moves on without another r
   expect(turn.vad("reprompt")).toBe("upload-silent");
   expect(turn.uploaded({ nextKey: "q1", completed: false })).toBe("listen");
   expect(turn.vad("silence")).toBe("upload");
+});
+
+test("a failed upload stays on the same question until a retry advances", () => {
+  const turn = createTurnController();
+  turn.startPlayback("q1");
+  turn.playbackEnded();
+  expect(turn.vad("silence")).toBe("upload");
+  expect(turn.uploadFailed()).toBe("retry");
+  expect(turn.mode).toBe("listening");
+  expect(recoverFromUploadError("The transcription service rejected the API key.")).toBe("retry");
+  expect(recoverFromUploadError("This interview is already completed.")).toBe("goodbye");
+  expect(turn.vad("silence")).toBe("upload");
+  expect(turn.uploaded({ nextKey: "q2", completed: false })).toBe("play-next");
+  expect(turn.playbackEnded()).toBe("listen");
 });

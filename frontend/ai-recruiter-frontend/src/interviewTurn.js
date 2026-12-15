@@ -63,5 +63,19 @@ export function createTurnController() {
       mode = "speaking";
       return "play-next";
     },
+    // The answer was not saved. Stay on this question and wait for an explicit retry.
+    uploadFailed() {
+      if (mode === "uploading" || mode === "speaking") {
+        mode = "listening";
+        return "retry";
+      }
+      if (mode === "listening") return "retry";
+      return "ignore";
+    },
   };
+}
+
+export function recoverFromUploadError(message) {
+  if (/already completed/i.test(message || "")) return "goodbye";
+  return "retry";
 }
