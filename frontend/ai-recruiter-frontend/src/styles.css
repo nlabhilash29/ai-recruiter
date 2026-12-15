@@ -147,6 +147,33 @@ textarea { min-height: 96px; resize: vertical; }
 
 .interview-top { justify-content: space-between; margin-bottom: 8px; }
 
+.desk-actions {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 12px;
+  margin: 20px 0 8px;
+}
+@media (min-width: 720px) {
+  .desk-actions { grid-template-columns: 1fr 1fr; }
+}
+.desk-cta { width: 100%; min-height: 64px; font-size: 1.05rem; }
+.desk-back { margin: 8px 0 16px; }
+.question-score {
+  margin: 0 0 8px;
+  font-size: 1.75rem;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+}
+.score-reason { margin-top: 8px; }
+.text-button {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: var(--blue-deep);
+  font-weight: 600;
+  cursor: pointer;
+}
+
 .id-row code {
   padding: 8px 10px;
   background: #f4f9fc;

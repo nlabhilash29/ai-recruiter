@@ -14,12 +14,20 @@ import requests
 from datetime import datetime
 from typing import Optional
 
-from file_processing import extract_candidate_info, extract_job_details, process_jd_file, process_resume_file, short_role_title
+from file_processing import (
+    extract_candidate_info,
+    extract_job_details,
+    extract_upload_text,
+    process_jd_file,
+    process_resume_file,
+    short_role_title,
+)
 from question_generation import (
     PROMPT_VERSION,
     analyze_response,
     generate_interview_questions,
     generate_next_main_question,
+    not_assessed_reason,
 )
 from rubric import DIMENSION_LABELS, aggregate, infer_role, infer_role_from_documents, rubric_for
 from confidence import assess_confidence
@@ -251,6 +259,24 @@ def _feedback_payload(row: Optional[RecruiterFeedback]) -> Optional[dict]:
     }
 
 
+async def _text_from_upload(upload: Optional[UploadFile]) -> str:
+    if upload is None or not (upload.filename or "").strip():
+        return ""
+    content = await upload.read()
+    return extract_upload_text(content, upload.filename or "")
+
+
+def _open_trace(interview: InterviewSession):
+    rubric = interview.rubric if isinstance(interview.rubric, dict) else {}
+    return observability.interview(
+        interview.id,
+        candidate_name=_candidate_label(interview),
+        role_family=interview.role_family or rubric.get("role_family") or "",
+        role_label=rubric.get("role_label") or "",
+        prompt_version=interview.prompt_version or PROMPT_VERSION,
+    )
+
+
 def _apply_generation_meta(interview: InterviewSession, summary: Optional[dict]) -> None:
     interview.trace_id = interview.trace_id or observability.trace_id_for(interview.id)
     interview.prompt_version = interview.prompt_version or PROMPT_VERSION
@@ -325,8 +351,15 @@ def build_report(interview: InterviewSession, include_documents: bool = True) ->
                 clarity_values.append(response.clarity_score)
             if (question.question_type or "").lower() == "cultural-fit" and response.score is not None:
                 cultural_values.append(response.score)
+            reason_code = not_assessed_reason(
+                question.question_text,
+                response.response_text or "",
+                no_speech=(response.response_text or "").lower().startswith("the candidate did not speak"),
+                job_text=interview.job_description.content if interview.job_description else "",
+            )
             responses[-1]["evidence"] = response.evidence or ""
             responses[-1]["dimension_scores"] = response.dimension_scores or {}
+            responses[-1]["not_assessed_reason"] = reason_code
         if responses:
             answered_questions += 1
         main_index = question.main_index or question.sequence_number
@@ -442,7 +475,8 @@ def build_report(interview: InterviewSession, include_documents: bool = True) ->
         "questions": questions_with_responses,
         "observability": {
             "trace_id": interview.trace_id,
-            "trace_url": observability.trace_url(interview.trace_id),
+            # The Langfuse URL stays on the connectivity check. Recruiter reports do not show it.
+            "trace_url": None,
             "prompt_version": interview.prompt_version,
             "model": interview.model,
             "latency_ms": interview.latency_ms,
@@ -763,14 +797,16 @@ async def create_interview_session(
     main_question_target: int = Form(5),
     role_family: str = Form(""),
     questions_json: str = Form(""),
+    jd_file: Optional[UploadFile] = File(None),
+    resume_file: Optional[UploadFile] = File(None),
     db: Session = Depends(get_db),
     _: None = Depends(require_recruiter),
 ):
     try:
         jd_key = (jd_id or "").strip()
         resume_key = (resume_id or "").strip()
-        jd_body = (jd_text or "").strip()
-        resume_body = (resume_text or "").strip()
+        jd_body = (jd_text or "").strip() or await _text_from_upload(jd_file)
+        resume_body = (resume_text or "").strip() or await _text_from_upload(resume_file)
         if jd_key or resume_key:
             if not jd_key or not resume_key:
                 _documents_required()
@@ -811,7 +847,7 @@ async def create_interview_session(
         )
         db.add(interview_session)
         db.flush()
-        with observability.interview(session_id):
+        with _open_trace(interview_session):
             interview_session.trace_id = observability.trace_id_for(session_id)
             interview_session.prompt_version = PROMPT_VERSION
             first = await generate_next_main_question(
@@ -1003,7 +1039,8 @@ async def speak_current_question(interview_id: str, db: Session = Depends(get_db
         raise HTTPException(status_code=400, detail="Interview is already completed")
     if not view["ready"]:
         raise HTTPException(status_code=400, detail="This interview is not ready yet.")
-    with observability.interview(interview_id):
+    with _open_trace(interview):
+        observability.annotate_trace(tags=[f"question:{view['current_question'].get('main_index') or 1}"])
         audio_output = text_to_speech(view["current_question"]["question_text"])
     return StreamingResponse(iter([audio_output]), media_type="audio/mpeg")
 
@@ -1209,7 +1246,7 @@ async def create_mock_interview(
         )
         db.add(interview_session)
         db.flush()
-        with observability.interview(session_id):
+        with _open_trace(interview_session):
             interview_session.trace_id = observability.trace_id_for(session_id)
             interview_session.prompt_version = PROMPT_VERSION
             first = await generate_next_main_question(
@@ -1400,7 +1437,7 @@ async def process_video(
     trace_cm = None
     try:
         interview_session = _get_interview_or_404(db, interview_id)
-        trace_cm = observability.interview(interview_session.id)
+        trace_cm = _open_trace(interview_session)
         trace_cm.__enter__()
         if not interview_session.trace_id:
             interview_session.trace_id = observability.trace_id_for(interview_session.id)
@@ -1467,6 +1504,7 @@ async def process_video(
             dimension=current_question.dimension,
             no_speech=silent,
             job_text=job.content if job else "",
+            question_index=current_question.main_index or current_question.sequence_number,
         )
         _store_answer(response, analysis, interview_session)
         db.flush()

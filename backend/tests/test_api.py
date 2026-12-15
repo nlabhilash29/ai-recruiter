@@ -467,6 +467,28 @@ class InterviewLoopTests(unittest.TestCase):
         self.assertEqual(created.json()["candidate_name"], "Jane Doe")
         self.assertEqual(created.json()["job_title"], "Backend Engineer")
 
+        attached = client.post(
+            "/interview/create",
+            headers=headers,
+            files={
+                "jd_file": ("role.txt", b"Job Title: Account Executive\nSell the platform.", "text/plain"),
+                "resume_file": ("person.txt", b"Grace Hopper\ngrace@example.com\nSold the platform.", "text/plain"),
+            },
+        )
+        self.assertEqual(attached.status_code, 200, attached.text)
+        self.assertEqual(attached.json()["role_family"], "sales")
+        self.assertEqual(attached.json()["candidate_name"], "Grace Hopper")
+        rejected = client.post(
+            "/interview/create",
+            headers=headers,
+            files={
+                "jd_file": ("notes.png", b"not a document", "image/png"),
+                "resume_file": ("person.txt", b"Grace Hopper sold software.", "text/plain"),
+            },
+        )
+        self.assertEqual(rejected.status_code, 400)
+        self.assertIn("pdf", rejected.json()["detail"].lower())
+
     def test_video_requires_openai_key_when_stub_is_off(self):
         previous = os.environ.get("AI_STUB")
         os.environ["AI_STUB"] = "0"

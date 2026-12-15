@@ -30,7 +30,7 @@ export default function ReportPage() {
 
   return (
     <div className="page">
-      <Link className="text-link" to="/recruiter">
+      <Link className="text-link" to="/recruiter?view=reports">
         View candidate reports
       </Link>
       {error ? <div className="alert alert-error">{error}</div> : null}

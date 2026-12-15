@@ -164,11 +164,28 @@ The report link is `https://<host>/project/<projectId>/traces/<traceId>`. The pr
 curl -X POST https://ai-recruiter-x7qm.onrender.com/recruiter/langfuse/test
 ```
 
-The JSON includes `http_status`, `errors`, and `trace_url`. Open `trace_url`. A span named `langfuse.connectivity` should be on that trace. The API log records the first ingestion status and any later rejection, with Langfuse's message and without the keys. Send the recruiter bearer token when `RECRUITER_AUTH_REQUIRED=true`.
+The JSON from that check includes `http_status`, `errors`, and `trace_url`. A span named `langfuse.connectivity` should be on that trace. The API log records the first ingestion status and any later rejection, with Langfuse's message and without the keys. Send the recruiter bearer token when `RECRUITER_AUTH_REQUIRED=true`.
 
 Cost is estimated from token counts. The built-in table prices `openai/gpt-oss-120b` at $0.15 per million input tokens and $0.60 per million output tokens. Replace those rates with `MODEL_PRICES_JSON` when the invoice differs.
 
-On the recruiter report, **How this score was built** shows the evidence check, model, latency, cost, prompt version, and a fallback badge. The confidence line is deterministic: it checks that the evidence quote is in the transcript, that a dimension was not scored without a quote, that the answer is not too thin, and that a fallback was not used. It does not call a model. When Langfuse is configured, the panel links to that interview's trace.
+On the recruiter report, each question shows the transcript (the first 50 words, with View more), the feedback, then **Score and reason**. The score is the question's number out of 10, or **Not assessed**, with the dimension scores and the reason underneath. The reason is the stored evidence and the nearest rubric anchor, or why the answer was not assessed (for example, the answer is too thin). Helpful / Not helpful, a score override, and a note still save on the answer. Model, latency, cost, prompt version, fallback chips, and the Langfuse link are not on this page.
+
+## Reviewing an interview in Langfuse
+
+The recruiter report does not link to Langfuse. Use the Langfuse project for that interview:
+
+1. Set `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, and `LANGFUSE_HOST` on the API. `GET /health` reports `observability.langfuse: true`.
+2. Open the project and filter **Sessions** to the interview id (the same id as the candidate link). Every span on that interview uses that session id.
+3. Filter **Users** by the candidate name, or **Tags** by role family (`sales`, `product_manager`, …), prompt version (`rubric-v1.3`), `not_assessed`, `injection`, `fallback:<reason>`, or `question:<index>`.
+4. Recruiter thumbs, the score override, and the note are scores on that trace: `recruiter.vote`, `recruiter.reason`, and `recruiter.score_override`.
+
+Confirm the connection without opening the report UI:
+
+```bash
+curl -X POST https://ai-recruiter-x7qm.onrender.com/recruiter/langfuse/test
+```
+
+The JSON `trace_url` is for that check. It is not included on the recruiter report.
 
 If scoring fails, the answer stays **Not assessed — scoring unavailable**, with empty dimension scores. Silence and answers that are too thin to score use that same empty state. A fallback (default questions, a thin answer, or a scoring failure) is an error event on the trace.
 

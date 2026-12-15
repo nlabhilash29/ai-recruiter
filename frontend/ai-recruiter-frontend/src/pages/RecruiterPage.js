@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import axios from "axios";
 import {
   API_URL,
@@ -29,8 +29,13 @@ export default function RecruiterPage() {
   const [setupMessage, setSetupMessage] = useState("");
   const [signingIn, setSigningIn] = useState(false);
 
+  const [searchParams] = useSearchParams();
+  const requested = searchParams.get("view");
+  const [desk, setDesk] = useState(requested === "reports" || requested === "create" ? requested : "home");
   const [jdText, setJdText] = useState("");
   const [resumeText, setResumeText] = useState("");
+  const [jdFile, setJdFile] = useState(null);
+  const [resumeFile, setResumeFile] = useState(null);
   const [interviewId, setInterviewId] = useState("");
   const [evaluation, setEvaluation] = useState([]);
   const [ready, setReady] = useState(false);
@@ -44,6 +49,10 @@ export default function RecruiterPage() {
 
   const authRequired = Boolean(access?.auth_required);
   const signedIn = !authRequired || Boolean(token);
+
+  useEffect(() => {
+    if (requested === "reports" || requested === "create") setDesk(requested);
+  }, [requested]);
 
   useEffect(() => {
     let cancelled = false;
@@ -114,22 +123,36 @@ export default function RecruiterPage() {
     setInterviews([]);
   }
 
+  function attachmentError(file) {
+    if (!file) return "";
+    if (!/\.(pdf|docx|txt)$/i.test(file.name || "")) return "Attach a PDF, DOCX, or TXT file.";
+    if (file.size > 5 * 1024 * 1024) return "That file is too large. Please keep it under 5 MB.";
+    return "";
+  }
+
   async function createInterview(event) {
     event.preventDefault();
-    if (!jdText.trim() || !resumeText.trim()) {
-      setFormError("A job description and a resume are both required.");
+    const jdProblem = attachmentError(jdFile);
+    const resumeProblem = attachmentError(resumeFile);
+    if (jdProblem || resumeProblem) {
+      setFormError(jdProblem || resumeProblem);
+      return;
+    }
+    if (!(jdText.trim() || jdFile) || !(resumeText.trim() || resumeFile)) {
+      setFormError("A job description and a resume are both required. Paste each one or attach a file.");
       return;
     }
     setBusy(true);
     setFormError("");
     setReady(false);
     try {
-      const headers = authHeaders();
-      const form = new URLSearchParams();
-      form.append("jd_text", jdText.trim());
-      form.append("resume_text", resumeText.trim());
+      const form = new FormData();
+      if (jdFile) form.append("jd_file", jdFile);
+      if (jdText.trim()) form.append("jd_text", jdText.trim());
+      if (resumeFile) form.append("resume_file", resumeFile);
+      if (resumeText.trim()) form.append("resume_text", resumeText.trim());
       const created = await axios.post(`${API_URL}/interview/create`, form, {
-        headers: { ...headers, "Content-Type": "application/x-www-form-urlencoded" },
+        headers: authHeaders(),
         timeout: 120000,
       });
       setInterviewId(created.data.interview_id);
@@ -173,8 +196,7 @@ export default function RecruiterPage() {
 
   const shareLink = interviewId ? candidateLink(interviewId) : "";
   const dimensions = evaluation.length ? evaluation : FALLBACK_EVALUATION;
-
-  const canCreate = Boolean(jdText.trim() && resumeText.trim());
+  const canCreate = Boolean((jdText.trim() || jdFile) && (resumeText.trim() || resumeFile));
 
   return (
     <div className="page">
@@ -190,11 +212,27 @@ export default function RecruiterPage() {
           </button>
         ) : null}
       </div>
-      <p className="lede">Create an interview from a job description and a resume, then send the link.</p>
-
-      {formError ? <div className="alert alert-error">{formError}</div> : null}
+      <p className="lede">Create an interview from a job description and a resume, or open a finished report.</p>
       {setupMessage ? <div className="alert alert-setup">{setupMessage}</div> : null}
 
+      {desk === "home" ? (
+        <div className="desk-actions">
+          <button type="button" className="btn btn-primary desk-cta" onClick={() => setDesk("create")}>
+            Create new interview
+          </button>
+          <button type="button" className="btn btn-secondary desk-cta" onClick={() => setDesk("reports")}>
+            View candidate reports
+          </button>
+        </div>
+      ) : (
+        <button type="button" className="text-button desk-back" onClick={() => setDesk("home")}>
+          Back
+        </button>
+      )}
+
+      {formError && desk === "create" ? <div className="alert alert-error">{formError}</div> : null}
+
+      {desk === "create" ? (
       <form className="card" onSubmit={createInterview}>
         <h2>New interview</h2>
         <label htmlFor="jd-text">Job description</label>
@@ -205,6 +243,15 @@ export default function RecruiterPage() {
           placeholder="Paste the job description"
           disabled={busy}
         />
+        <label htmlFor="jd-file">Or attach the job description</label>
+        <input
+          id="jd-file"
+          type="file"
+          accept=".pdf,.docx,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain"
+          disabled={busy}
+          onChange={(event) => setJdFile(event.target.files?.[0] || null)}
+        />
+        {jdFile ? <p className="muted">{jdFile.name}</p> : null}
         <label htmlFor="resume-text">Resume</label>
         <textarea
           id="resume-text"
@@ -213,12 +260,22 @@ export default function RecruiterPage() {
           placeholder="Paste the resume"
           disabled={busy}
         />
+        <label htmlFor="resume-file">Or attach the resume</label>
+        <input
+          id="resume-file"
+          type="file"
+          accept=".pdf,.docx,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain"
+          disabled={busy}
+          onChange={(event) => setResumeFile(event.target.files?.[0] || null)}
+        />
+        {resumeFile ? <p className="muted">{resumeFile.name}</p> : null}
         <button className="btn btn-primary" type="submit" disabled={busy || !canCreate}>
           {busy ? "Working…" : "Create interview"}
         </button>
       </form>
+      ) : null}
 
-      {ready && interviewId && (
+      {desk === "create" && ready && interviewId && (
         <section className="card ready-card">
           <h2>Interview is ready. Questions are ready.</h2>
           <p>The candidate will be evaluated on:</p>
@@ -239,6 +296,7 @@ export default function RecruiterPage() {
         </section>
       )}
 
+      {desk === "reports" ? (
       <section className="card">
         <h2>View candidate reports</h2>
         <label htmlFor="interview-search">Search</label>
@@ -271,6 +329,7 @@ export default function RecruiterPage() {
           })}
         </ul>
       </section>
+      ) : null}
     </div>
   );
 }

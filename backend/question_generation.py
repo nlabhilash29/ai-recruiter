@@ -1088,6 +1088,29 @@ def _attach_dimensions(analysis: Dict[str, Any], role_family: str) -> Dict[str, 
     return analysis
 
 
+def _mark_score_span(current, analysis: Dict[str, Any], question_index: int | None) -> None:
+    reason = analysis.get("not_assessed_reason")
+    fallback = analysis.get("fallback_used")
+    current.set(
+        question_index=question_index,
+        not_assessed=bool(analysis.get("not_assessed")),
+        not_assessed_reason=reason,
+        injection=reason == "injection" or bool(analysis.get("injection_capped")),
+        fallback_reason=fallback,
+    )
+    tags = []
+    if analysis.get("not_assessed"):
+        tags.append("not_assessed")
+    if reason == "injection" or analysis.get("injection_capped"):
+        tags.append("injection")
+    if fallback:
+        tags.append(f"fallback:{fallback}")
+    if reason:
+        tags.append(reason)
+    if tags:
+        observability.annotate_trace(tags=tags)
+
+
 async def analyze_response(
     question: str,
     response: str,
@@ -1095,11 +1118,19 @@ async def analyze_response(
     dimension: str | None = None,
     no_speech: bool = False,
     job_text: str = "",
+    question_index: int | None = None,
 ) -> Dict[str, Any]:
     """Score an answer and always return feedback plus improvement text."""
     mark = observability.llm_mark()
-    with observability.span("scoring", dimension=dimension or "", role_family=role_family):
-        return _analyze_response(question, response, role_family, dimension, no_speech, job_text, mark)
+    with observability.span(
+        "scoring",
+        dimension=dimension or "",
+        role_family=role_family,
+        question_index=question_index,
+    ) as current:
+        analysis = _analyze_response(question, response, role_family, dimension, no_speech, job_text, mark)
+        _mark_score_span(current, analysis, question_index)
+        return analysis
 
 
 def _analyze_response(

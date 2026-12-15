@@ -1,5 +1,34 @@
+import { useState } from "react";
 import { formatScore } from "../api";
 import ScoreExplain from "./ScoreExplain";
+
+const NOT_ASSESSED_COPY = {
+  silence: "No speech was detected, so this question was not scored.",
+  non_english: "The answer is not in English, so it was not assessed.",
+  protected_info: "The answer only shares personal contact or identity details, so it was not assessed.",
+  injection: "The answer could not be assessed.",
+  dont_know: "The candidate did not answer the question, so it was not assessed.",
+  thin: "The answer is too thin to assess.",
+  off_topic: "The answer does not address the question, so it was not assessed.",
+};
+
+function Transcript({ text }) {
+  const [open, setOpen] = useState(false);
+  const words = String(text || "").trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return <p className="transcript">No transcript was saved.</p>;
+  const clipped = words.length > 50;
+  const shown = open || !clipped ? words.join(" ") : `${words.slice(0, 50).join(" ")}…`;
+  return (
+    <>
+      <p className="transcript">{shown}</p>
+      {clipped ? (
+        <button type="button" className="text-button" onClick={() => setOpen((value) => !value)}>
+          {open ? "View less" : "View more"}
+        </button>
+      ) : null}
+    </>
+  );
+}
 
 function ScoreBar({ value }) {
   const label = formatScore(value);
@@ -31,19 +60,6 @@ function anchorText(anchors, score) {
     .sort((left, right) => Math.abs(left - value) - Math.abs(right - value));
   if (!points.length) return "";
   return anchors[points[0]] || anchors[String(points[0])] || "";
-}
-
-function formatTraceCost(value) {
-  if (value === null || value === undefined || value === "") return "—";
-  const number = Number(value);
-  if (Number.isNaN(number)) return "—";
-  if (number === 0) return "$0";
-  return `$${number.toFixed(4)}`;
-}
-
-function formatTraceLatency(value) {
-  if (value === null || value === undefined || value === "") return "—";
-  return `${value} ms`;
 }
 
 const LEGACY_NOTE =
@@ -134,53 +150,6 @@ export default function ResultsView({ report, explain = false }) {
         )}
       </article>
 
-      {explain && report.observability ? (
-        <aside className="explain explain-session">
-          <h2>Interview trace</h2>
-          <div className="chip-row">
-            {report.observability.fallback_label ? (
-              <span className="badge badge-warn">Fallback · {report.observability.fallback_label}</span>
-            ) : report.observability.model === "stub" ? (
-              <span className="badge badge-high">Stubbed questions</span>
-            ) : report.observability.model ? (
-              <span className="badge badge-high">Questions generated</span>
-            ) : (
-              <span className="badge">Trace not stored</span>
-            )}
-            {report.observability.prompt_version ? (
-              <span className="badge">{report.observability.prompt_version}</span>
-            ) : null}
-          </div>
-          <dl className="explain-meta">
-            <div>
-              <dt>Trace</dt>
-              <dd>{report.observability.trace_id || "Not stored for this interview"}</dd>
-            </div>
-            <div>
-              <dt>Question model</dt>
-              <dd>{report.observability.model || "Not recorded"}</dd>
-            </div>
-            <div>
-              <dt>Question latency</dt>
-              <dd>{formatTraceLatency(report.observability.latency_ms)}</dd>
-            </div>
-            <div>
-              <dt>Question cost</dt>
-              <dd>{formatTraceCost(report.observability.cost_usd)}</dd>
-            </div>
-          </dl>
-          {report.observability.trace_url ? (
-            <a className="plain-link" href={report.observability.trace_url} target="_blank" rel="noreferrer">
-              Open this interview in Langfuse
-            </a>
-          ) : (
-            <p className="muted explain-note">
-              A Langfuse link appears here when LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY, and LANGFUSE_HOST are set.
-            </p>
-          )}
-        </aside>
-      ) : null}
-
       {(report.questions || []).map((question, index) => (
         <article className="question-card" key={question.id || index}>
           <header className="question-card-head">
@@ -198,48 +167,65 @@ export default function ResultsView({ report, explain = false }) {
             const primary = dimensions.find((dimension) => dimension.id === question.dimension);
             const primaryScore = primary ? dimensionScores[primary.id] : null;
             const nearest = anchorText(primary?.anchors, primaryScore);
+            const questionScore = formatScore(response.score);
+            const assessed = questionScore !== null || scoredDimensions.length > 0;
+            const reasonCode = response.not_assessed_reason;
+            const confidenceReason = (response.confidence?.reasons || [])[0];
+            const reason = !assessed
+              ? NOT_ASSESSED_COPY[reasonCode] || confidenceReason || "This answer was not assessed."
+              : [evidence ? `Evidence: “${evidence}”` : "", nearest ? `Nearest anchor: ${nearest}` : ""]
+                  .filter(Boolean)
+                  .join(" ");
             return (
               <div className="answer-block" key={responseIndex}>
                 <h4>Transcript</h4>
-                <p className="transcript">{response.response_text || "No transcript was saved."}</p>
-                {evidence ? (
-                  <>
-                    <h4>Evidence</h4>
-                    <p>“{evidence}”</p>
-                  </>
-                ) : null}
-                <div className="chip-row">
-                  {scoredDimensions.map((dimension) => (
-                    <ScoreChip key={dimension.id} label={dimension.label} value={dimensionScores[dimension.id]} />
-                  ))}
-                  {scoredDimensions.length === 0 && (
-                    <>
-                      <ScoreChip label="Relevance" value={response.score} />
-                      <ScoreChip label="Clarity" value={response.clarity_score} />
-                      <ScoreChip label="Technical" value={response.technical_accuracy} />
-                    </>
-                  )}
-                </div>
-                {nearest ? <p className="muted">Nearest anchor: {nearest}</p> : null}
+                {explain ? (
+                  <Transcript text={response.response_text} />
+                ) : (
+                  <p className="transcript">{response.response_text || "No transcript was saved."}</p>
+                )}
                 {feedback ? (
                   <>
                     <h4>Feedback</h4>
                     <p>{feedback}</p>
                   </>
                 ) : null}
-                {improve ? (
-                  <>
-                    <h4>What to improve</h4>
-                    <p>{improve}</p>
-                  </>
-                ) : null}
                 {explain ? (
-                  <ScoreExplain
-                    interviewId={report.interview_id}
-                    response={response}
-                    traceUrl={report.observability?.trace_url}
-                  />
-                ) : null}
+                  <section className="score-reason" aria-label="Score and reason">
+                    <h4>Score and reason</h4>
+                    <p className="question-score">{assessed ? `${questionScore || formatScore(scoredDimensions[0] && dimensionScores[scoredDimensions[0].id])}/10` : "Not assessed"}</p>
+                    {assessed && scoredDimensions.length > 0 ? (
+                      <div className="chip-row">
+                        {scoredDimensions.map((dimension) => (
+                          <ScoreChip key={dimension.id} label={dimension.label} value={dimensionScores[dimension.id]} />
+                        ))}
+                      </div>
+                    ) : null}
+                    {reason ? <p>{reason}</p> : null}
+                  </section>
+                ) : (
+                  <>
+                    {evidence ? (
+                      <>
+                        <h4>Evidence</h4>
+                        <p>“{evidence}”</p>
+                      </>
+                    ) : null}
+                    <div className="chip-row">
+                      {scoredDimensions.map((dimension) => (
+                        <ScoreChip key={dimension.id} label={dimension.label} value={dimensionScores[dimension.id]} />
+                      ))}
+                    </div>
+                    {nearest ? <p className="muted">Nearest anchor: {nearest}</p> : null}
+                    {improve ? (
+                      <>
+                        <h4>What to improve</h4>
+                        <p>{improve}</p>
+                      </>
+                    ) : null}
+                  </>
+                )}
+                {explain ? <ScoreExplain interviewId={report.interview_id} response={response} /> : null}
               </div>
             );
           })}
