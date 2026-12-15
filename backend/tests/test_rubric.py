@@ -34,6 +34,23 @@ class RubricTests(unittest.TestCase):
             "product_manager",
         )
         self.assertEqual(infer_role_from_documents("Hello", "No title words here."), "general")
+        # The resume says engineer. The job is sales and only mentions engineers as partners.
+        self.assertEqual(
+            infer_role_from_documents(
+                "Job Title: Account Executive",
+                "Sell the platform. You will partner with software engineers.",
+                "Staff software engineer who writes Python and designs systems.",
+            ),
+            "sales",
+        )
+        self.assertEqual(
+            infer_role_from_documents(
+                "",
+                "Partner with software engineers to prioritize the roadmap.",
+                "I am a software engineer.",
+            ),
+            "general",
+        )
 
     def test_unassessed_dimensions_do_not_change_the_overall(self):
         full = {"problem_solving": 8, "communication": 8, "role_knowledge": 8, "ownership": 8, "collaboration": 8}
@@ -55,6 +72,12 @@ class RubricTests(unittest.TestCase):
         self.assertIn("Mixed", recommend(5, mixed))
         weak = {key: 3 for key in DIMENSIONS}
         self.assertIn("do not advance", recommend(3, weak))
+        strong_rows = [{key: 8 for key in DIMENSIONS}, {key: 8 for key in DIMENSIONS}]
+        silent = {key: None for key in DIMENSIONS}
+        rolled = aggregate(strong_rows + [silent], "sales")
+        self.assertNotIn("Yes — advance", rolled["recommendation"])
+        self.assertNotIn("Strong yes", rolled["recommendation"])
+        self.assertIn("Mixed", rolled["recommendation"])
 
     def test_follow_up_is_one_reason_or_none(self):
         long_answer = " ".join(["example"] * 40)

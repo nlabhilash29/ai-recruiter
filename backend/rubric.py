@@ -11,6 +11,8 @@ guessed, which is the public Chakra rule.
 
 from __future__ import annotations
 
+import re
+
 DIMENSIONS = (
     "problem_solving",
     "communication",
@@ -144,25 +146,86 @@ def normalize_role(value: str | None) -> str:
     return "general"
 
 
-def infer_role(title: str | None) -> str:
-    text = (title or "").lower()
-    if "forward" in text and "deploy" in text:
+# Phrases that name the job itself. "Work with software engineers" is not one of them.
+_ROLE_PHRASES = (
+    ("forward_deployed_engineer", (
+        "forward-deployed engineer",
+        "forward deployed engineer",
+        "forward-deployed",
+        "forward deployed",
+        "solutions engineer",
+        "customer engineer",
+    )),
+    ("product_manager", ("product manager", "product owner")),
+    ("sales", (
+        "account executive",
+        "account manager",
+        "sales manager",
+        "sales representative",
+        "salesperson",
+    )),
+    ("software_developer", (
+        "software engineer",
+        "software developer",
+        "backend engineer",
+        "frontend engineer",
+        "full-stack engineer",
+        "full stack engineer",
+        "full-stack developer",
+        "full stack developer",
+        "site reliability",
+        "programmer",
+    )),
+)
+
+TECHNICAL_ROLES = {"software_developer", "forward_deployed_engineer"}
+
+
+def _match_role_phrases(text: str) -> str | None:
+    lowered = re.sub(r"\s+", " ", (text or "").lower())
+    if not lowered.strip():
+        return None
+    # Collaborators are not the job being hired.
+    cleaned = re.sub(
+        r"\b(?:with|alongside|partner(?:ing)? with|and our|and the)\s+(?:software\s+)?engineers\b",
+        " ",
+        lowered,
+    )
+    padded = f" {cleaned} "
+    if re.search(r"\bfde\b", padded):
         return "forward_deployed_engineer"
-    if "fde" in text.split() or "solutions engineer" in text or "customer engineer" in text:
-        return "forward_deployed_engineer"
-    if "product manager" in text or text.strip() in {"pm", "product"}:
-        return "product_manager"
-    if "sales" in text or "account executive" in text or "account manager" in text:
+    if re.search(r"\bsales\b", padded):
         return "sales"
-    if any(word in text for word in ("engineer", "developer", "software", "sre", "programmer")):
+    if re.search(r"\bsre\b", padded):
         return "software_developer"
-    return "general"
+    for family, phrases in _ROLE_PHRASES:
+        for phrase in phrases:
+            if phrase in padded:
+                return family
+    return None
+
+
+def infer_role(title: str | None) -> str:
+    """Role family from a title or job description. Incidental 'engineer' mentions do not count."""
+    text = title or ""
+    for line in text.splitlines():
+        if re.match(r"\s*(job title|title|role|position)\s*:", line, re.IGNORECASE):
+            found = _match_role_phrases(line.split(":", 1)[-1])
+            if found:
+                return found
+    first = text.strip().split("\n")[0][:160]
+    if len(first) <= 80:
+        found = _match_role_phrases(first)
+        if found:
+            return found
+    return _match_role_phrases(text[:1500]) or "general"
 
 
 def infer_role_from_documents(*parts: str | None) -> str:
-    """First specific match wins: title, then job description, then resume. Otherwise general."""
-    for part in parts:
-        family = infer_role(part)
+    """Title, then job description. A trailing resume cannot change the family."""
+    job_parts = list(parts[:-1]) if len(parts) > 1 else list(parts)
+    for part in job_parts:
+        family = infer_role(part or "")
         if family != "general":
             return family
     return "general"
@@ -258,11 +321,15 @@ def follow_up_reason(answer: str, analysis: dict) -> str | None:
     return None
 
 
-def recommend(overall, scores: dict) -> str:
+def recommend(overall, scores: dict, unassessed_answers: int = 0) -> str:
+    """Do not say yes when a key answer was not assessed or was score-capped."""
     assessed = [value for value in clean_dimension_scores(scores).values() if value is not None]
     if len(assessed) < 3 or overall is None:
         return "Not enough evidence to recommend yet"
     lowest = min(assessed)
+    would_advance = (overall >= 8 and lowest >= 6) or (overall >= 6.5 and lowest >= 4)
+    if unassessed_answers and would_advance:
+        return "Mixed — another conversation before deciding"
     if overall >= 8 and lowest >= 6:
         return "Strong yes — advance"
     if overall >= 6.5 and lowest >= 4:
@@ -275,8 +342,11 @@ def recommend(overall, scores: dict) -> str:
 def aggregate(per_answer: list[dict], role: str | None) -> dict:
     """Average each dimension across answers that actually assessed it."""
     buckets = {key: [] for key in DIMENSIONS}
+    unassessed = 0
     for scores in per_answer:
         cleaned = clean_dimension_scores(scores)
+        if all(value is None for value in cleaned.values()):
+            unassessed += 1
         for key, value in cleaned.items():
             if value is not None:
                 buckets[key].append(value)
@@ -288,5 +358,6 @@ def aggregate(per_answer: list[dict], role: str | None) -> dict:
     return {
         "dimensions": averaged,
         "overall": overall,
-        "recommendation": recommend(overall, averaged),
+        "unassessed_answers": unassessed,
+        "recommendation": recommend(overall, averaged, unassessed_answers=unassessed),
     }
