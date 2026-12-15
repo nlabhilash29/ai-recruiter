@@ -26,7 +26,7 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 # Bump when the scoring or question prompts change in a way a trace should name.
-PROMPT_VERSION = "rubric-v1.4"
+PROMPT_VERSION = "rubric-v1.5"
 
 # Static scoring rules. Tests lock the calibration lines; the model still has to follow them.
 # The extra lines about English and specific feedback are prompt-only. The judge flags they
@@ -1443,6 +1443,7 @@ Each question is one sentence, at most 25 words, and asks only one thing.
 No long preamble that restates the resume. A brief anchor clause is fine, such as "At HackerRank you built the AI Fluency Score."
 No multi-part questions, and no second ask such as "and how", "and what", or "and why".
 Do not ask generic questions. Do not ask coding, algorithm, debugging, or implementation questions unless the job is a technical role such as a software engineer or developer.
+{_QUESTION_LANGUAGE_RULES}
 question_type must be one of: problem_solving, communication, role_knowledge, ownership, collaboration.
 Use problem_solving for strategy, ownership for execution, collaboration for stakeholders, role_knowledge for metrics, and communication for the domain skill.
 key_points is a short string of 3-4 things to listen for.
@@ -1466,6 +1467,7 @@ Resume:
                                 "Use one unused matching detail from the resume in each question. "
                                 "Do not default to software-engineering questions. "
                                 "Each question is one sentence of at most 25 words. "
+                                f"{_QUESTION_LANGUAGE_RULES} "
                                 "Return JSON only."
                             ),
                         },
@@ -1653,43 +1655,238 @@ def _clip_question(text: str) -> str:
     return sentence
 
 
-_ANCHOR_VERBS = frozenset(
-    {"led", "built", "shipped", "owned", "ran", "wrote", "managed", "launched", "created", "designed", "delivered"}
+_QUESTION_LANGUAGE_RULES = (
+    "Write a natural, grammatical question a person would ask aloud. "
+    "When you name a company, product, or project, keep the capitalization from the resume or job description. "
+    "Never paste a section header such as Relevant Experience, Work History, or Skills. "
+    "Never drop a raw resume fragment into the sentence. "
+    "If you mention money, keep the unit, such as million, thousand, percent, or ARR. "
+    'Never leave a bare amount such as "$2".'
 )
-_NAME_LINE = re.compile(r"^[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2}$")
+
+_SECTION_HEADINGS = {
+    "relevant experience",
+    "professional experience",
+    "work experience",
+    "professional summary",
+    "work history",
+    "employment history",
+    "experience",
+    "summary",
+    "skills",
+    "technical skills",
+    "education",
+    "projects",
+    "certifications",
+    "awards",
+}
+
+_LEADING_VERBS = {
+    "built", "shipped", "led", "owned", "managed", "created", "developed", "secured",
+    "wrote", "reset", "designed", "launched", "leading", "building", "shipping",
+    "running", "managing", "creating", "developing", "invoking", "invoke", "invoked",
+    "ran",
+}
+
+_BARE_VERBS = {
+    "invoke", "invoked", "secure", "secured", "implement", "implemented",
+    "deliver", "delivered", "achieve", "achieved", "ensure", "ensured",
+    "enable", "enabled",
+}
+
+_VAGUE_NOUNS = {
+    "experience", "effort", "work", "role", "team", "point", "result", "thing",
+    "area", "skill", "skills", "background", "history", "summary", "stuff",
+}
+
+_ROLE_WORDS = {
+    "product", "manager", "engineer", "developer", "software", "sales", "designer",
+    "analyst", "director", "senior", "junior", "forward", "deployed", "general",
+}
+
+_IGNORE_CAPITALS = _LEADING_VERBS | _VAGUE_NOUNS | _ROLE_WORDS | {
+    "relevant", "professional", "customer", "company", "title", "job",
+    "responsibilities", "requirements", "the", "this", "that", "with", "from",
+}
+
+_CURRENCY_FRAGMENT = re.compile(
+    r"\$\d{1,3}(?!\d)(?![kKmMbB]\b)(?!\s*(?:million|billion|thousand)\b)(?!,)"
+)
+_SECTION_SLOT = re.compile(
+    r"\bin\s+(?:the\s+)?relevant\s+experience\b|\b(?:professional|work)\s+experience\b|\brelevant\s+experience\b",
+    re.IGNORECASE,
+)
+_UNGRAMMATICAL_SLOT = re.compile(
+    r"\b(?:the|a|an)\s+(?:\w+\s+){1,4}(?:invoke|secure|implement|deliver|achieve|ensure|enable)\b"
+    r"|\b(?:leading|relevant)\s+\w+\s+invoke\b",
+    re.IGNORECASE,
+)
+_HEADING_PREFIX = re.compile(
+    r"^(?:relevant experience|professional experience|work experience|work history|"
+    r"professional summary|summary|technical skills|skills|education|projects)\s*[:\-–—]\s*",
+    re.IGNORECASE,
+)
+_LEADING_VERB_PREFIX = re.compile(
+    r"^(?:i|we)\s+(?:shipped|led|built|owned|ran|managed|created|developed|secured|wrote|reset|designed|launched|invoked)\s+"
+    r"|^(?:shipped|led|built|owned|ran|managed|created|developed|secured|wrote|reset|designed|launched|leading|invoking|invoked)\s+",
+    re.IGNORECASE,
+)
 
 
-def _spoken_anchor(phrase: str) -> str:
-    """Drop a leading verb so the phrase can sit in a sentence: 'led checkout rewrite' -> 'the checkout rewrite'."""
-    words = [word for word in (phrase or "").split() if word]
-    if words and words[0] in _ANCHOR_VERBS:
-        words = words[1:]
-    if not words:
+def question_quality_issues(text: str, sources: str = "") -> List[str]:
+    """Reasons a question should not be shown. An empty list means it can be asked."""
+    cleaned = " ".join((text or "").split())
+    issues = []
+    if _CURRENCY_FRAGMENT.search(cleaned):
+        issues.append("currency_fragment")
+    if _SECTION_SLOT.search(cleaned):
+        issues.append("section_header")
+    if _UNGRAMMATICAL_SLOT.search(cleaned):
+        issues.append("ungrammatical_phrase")
+    if _lowercased_proper_noun(cleaned, sources):
+        issues.append("lowercased_name")
+    return issues
+
+
+def is_acceptable_question(text: str, sources: str = "") -> bool:
+    return not question_quality_issues(text, sources)
+
+
+def _lowercased_proper_noun(question: str, sources: str) -> str:
+    """A name from the resume or job description that lost its capital letter."""
+    if not sources:
         return ""
-    return "the " + " ".join(words)
+    for match in re.finditer(r"\b([A-Z][a-z]{3,})\b", sources):
+        word = match.group(1)
+        if word.lower() in _IGNORE_CAPITALS:
+            continue
+        if re.search(rf"\b{re.escape(word)}\b", question):
+            continue
+        if re.search(rf"\b{re.escape(word.lower())}\b", question):
+            return word
+    return ""
+
+
+def _generic_question(role_label: str, dimension: str) -> str:
+    role = (role_label or "this role").strip() or "this role"
+    prompts = {
+        "problem_solving": f"What unclear problem did you choose to solve as a {role}?",
+        "communication": f"How did you explain a difficult point outside your team as a {role}?",
+        "role_knowledge": f"What result best matches your work as a {role}?",
+        "ownership": f"What did you personally decide as a {role}?",
+        "collaboration": f"Where did you disagree with someone you depended on as a {role}?",
+    }
+    return prompts.get(dimension) or f"What choice from your background fits this {role} work?"
+
+
+def coerce_acceptable_question(
+    text: str,
+    revise,
+    fallback: str,
+    sources: str = "",
+    attempts: int = _UNIQUENESS_RETRIES,
+) -> str:
+    """Regenerate a broken question a bounded number of times, then use a clean one."""
+    current = " ".join((text or "").split())
+    safe = " ".join((fallback or "").split()) or _generic_question("this role", "")
+
+    def usable(candidate: str) -> bool:
+        return bool(candidate) and is_acceptable_question(candidate, sources) and is_short_question(candidate)
+
+    for _ in range(attempts):
+        if usable(current):
+            return current
+        if revise is None:
+            break
+        current = " ".join((revise(current) or "").split())
+    if usable(current):
+        return current
+    if is_acceptable_question(safe, sources):
+        return safe
+    return _generic_question("this role", "")
+
+
+def _phrase_is_concrete(phrase: str) -> bool:
+    words = re.findall(r"[A-Za-z][A-Za-z0-9'+]*", phrase or "")
+    if not words:
+        return False
+    if words[-1].lower() in _BARE_VERBS or words[-1].lower() in _LEADING_VERBS:
+        return False
+    content = [word for word in words if word.lower() not in {"the", "a", "an"}]
+    if not content:
+        return False
+    non_concrete = _VAGUE_NOUNS | _ROLE_WORDS | set(_SECTION_HEADINGS)
+    if all(word.lower() in non_concrete for word in content):
+        return False
+    lowered = " ".join(word.lower() for word in words)
+    if lowered in _SECTION_HEADINGS:
+        return False
+    if lowered.startswith(("relevant experience", "work experience", "professional experience")):
+        return False
+    if _CURRENCY_FRAGMENT.search(phrase or ""):
+        return False
+    return True
+
+
+def _anchors_from_piece(piece: str) -> List[str]:
+    """Concrete phrases from one line, with the capitalization the resume used."""
+    text = (piece or "").strip(" \t-•*")
+    if not text or ("@" in text and " " not in text):
+        return []
+    heading = re.sub(r"[^a-z ]", "", text.lower()).strip()
+    if heading in _SECTION_HEADINGS:
+        return []
+    text = _HEADING_PREFIX.sub("", text).strip(" \t-–—")
+    if not text:
+        return []
+    found = []
+    for match in re.finditer(r"\b([A-Z][A-Za-z0-9'+]*(?:\s+[A-Z][A-Za-z0-9'+]*){0,3})\b", text):
+        span = match.group(1).strip()
+        if len(span) < 3 or span.lower() in _IGNORE_CAPITALS or span.lower() in _LEADING_VERBS:
+            continue
+        if " " not in span:
+            found.append(span)
+            continue
+        if _phrase_is_concrete(span):
+            # A line that is only a person's name is not a project to ask about.
+            if match.start() < 3 and not text[match.end() :].strip(" .,-–—"):
+                continue
+            found.append(span)
+    stripped = _LEADING_VERB_PREFIX.sub("", text).strip()
+    for match in re.finditer(
+        r"\b(the|a|an)\s+([A-Za-z][A-Za-z0-9'+]*(?:\s+[A-Za-z][A-Za-z0-9'+]*){0,2})",
+        stripped,
+        re.IGNORECASE,
+    ):
+        words = [match.group(1).lower(), *match.group(2).split()]
+        kept = []
+        for word in words:
+            if kept and word.lower() in {"to", "for", "with", "from", "and", "or", "of", "on", "in", "at"}:
+                break
+            kept.append(word)
+        phrase = " ".join(kept)
+        if not _phrase_is_concrete(phrase):
+            continue
+        if phrase.startswith(("a ", "an ")):
+            phrase = "the " + phrase.split(" ", 1)[1]
+        found.append(phrase)
+    return found
 
 
 def resume_anchors(text: str) -> List[str]:
-    """Short distinctive phrases from a resume, in order, at most one per line or sentence."""
+    """Short concrete phrases from a resume, in order, keeping their capitalization."""
     chunks = []
     seen = set()
     pieces = re.split(r"[\n;]+|(?<=[.!?])\s+", (text or "").replace("\r", "\n"))
     for piece in pieces:
-        stripped = piece.strip()
-        if not stripped or "@" in stripped:
-            continue
-        if _NAME_LINE.match(stripped):
-            continue
-        tokens = _content_tokens(stripped)
-        if len(tokens) < 2:
-            continue
-        phrase = " ".join(tokens[:3])
-        if phrase in seen:
-            continue
-        seen.add(phrase)
-        chunks.append(phrase)
-        if len(chunks) == 5:
-            break
+        for phrase in _anchors_from_piece(piece):
+            key = phrase.lower()
+            if not phrase or key in seen:
+                continue
+            seen.add(key)
+            chunks.append(phrase)
+            if len(chunks) == 5:
+                return chunks
     return chunks
 
 
@@ -1700,9 +1897,29 @@ def _anchor_for(resume_content: str, main_index: int, priors: List[str]) -> str:
     start = max(main_index, 1) - 1
     ordered = anchors[start:] + anchors[:start]
     for phrase in ordered:
-        if phrase and not any(questions_overlap(phrase, prior, resume_content) for prior in priors if prior):
-            return phrase
+        if not phrase:
+            continue
+        if any(
+            phrase.lower() in prior.lower() or questions_overlap(phrase, prior, resume_content)
+            for prior in priors
+            if prior
+        ):
+            continue
+        return phrase
     return ""
+
+
+def _anchor_clause(anchor: str) -> str:
+    if not anchor:
+        return ""
+    if anchor.lower().startswith(("the ", "a ", "an ")):
+        phrase = anchor
+        if phrase.lower().startswith(("a ", "an ")):
+            phrase = "the " + phrase.split(" ", 1)[1]
+        return f" in {phrase}"
+    if " " in anchor:
+        return f" in the {anchor}"
+    return f" at {anchor}"
 
 
 def coerce_short_question(text: str, shorten, fallback: str, attempts: int = _LENGTH_RETRIES) -> str:
@@ -1751,20 +1968,24 @@ def fallback_question(
     resume_content: str = "",
     priors: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """One short role-shaped question. Never a coding prompt, and not a second ask."""
+    """One short role-shaped question. A messy resume fragment is left out rather than slotted in."""
     role = (role_label or "this role").strip() or "this role"
-    anchor = _spoken_anchor(_anchor_for(resume_content, main_index, priors or []))
-    where = f" in {anchor}" if anchor else ""
-    prompts = {
-        "problem_solving": f"What unclear problem did you choose to solve{where} as a {role}?",
-        "communication": f"How did you explain a difficult point outside your team{where} as a {role}?",
-        "role_knowledge": f"What result{where} best matches your work as a {role}?",
-        "ownership": f"What did you personally decide{where} as a {role}?",
-        "collaboration": f"Where did you disagree with someone you depended on{where} as a {role}?",
+    generic = _generic_question(role, dimension)
+    clause = _anchor_clause(_anchor_for(resume_content, main_index, priors or []))
+    prompted = {
+        "problem_solving": f"What unclear problem did you choose to solve{clause} as a {role}?",
+        "communication": f"How did you explain a difficult point outside your team{clause} as a {role}?",
+        "role_knowledge": f"What result{clause} best matches your work as a {role}?",
+        "ownership": f"What did you personally decide{clause} as a {role}?",
+        "collaboration": f"Where did you disagree with someone you depended on{clause} as a {role}?",
     }
-    text = prompts.get(dimension) or f"What choice from your background{where} fits this {role} work?"
-    if not is_short_question(text):
-        text = _clip_question(text)
+    text = prompted.get(dimension) or f"What choice from your background{clause} fits this {role} work?"
+    if (
+        not clause
+        or not is_acceptable_question(text, resume_content)
+        or not is_short_question(text)
+    ):
+        text = generic
     return {
         "question_text": text,
         "question_type": dimension,
@@ -1772,6 +1993,7 @@ def fallback_question(
         "key_points": "A specific example, the candidate's own actions, and a result",
         "dimension": dimension,
         "main_index": main_index,
+        "fallback": True,
     }
 
 
@@ -1892,6 +2114,35 @@ def _role_is_non_technical(role: str) -> bool:
     return family not in TECHNICAL_ROLES
 
 
+def _llm_repair(text: str, *, role: str, dimension: str, technical_rule: str, resume: str) -> str:
+    """Ask once for a grammatical rewrite. An empty string means the caller should fall back."""
+    try:
+        raw = complete_chat(
+            [
+                {
+                    "role": "system",
+                    "content": "You rewrite one interview question so it is natural and grammatical. Return only the question.",
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"{_QUESTION_LANGUAGE_RULES}\n"
+                        f"Role: {role}. Focus: {dimension}.\n{technical_rule}\n"
+                        "One sentence, at most 25 words, one ask, one question mark.\n"
+                        f"Resume:\n{(resume or '')[:2000]}\n\n"
+                        f"Rewrite this question:\n{text}"
+                    ),
+                },
+            ],
+            max_completion_tokens=200,
+            temperature=0.2,
+        )
+        return _question_from_model_text(raw)
+    except Exception as exc:
+        logger.error("Question repair failed: %s", exc)
+        return ""
+
+
 def shape_question_text(
     text: str,
     *,
@@ -1902,9 +2153,11 @@ def shape_question_text(
     priors: List[str],
     technical_rule: str,
     use_model: bool,
+    sources: str = "",
 ) -> str:
-    """Shorten, then drop a repeated anchor. Both steps are bounded, then a short fallback."""
+    """Shorten, drop a repeated anchor, then reject a broken question."""
     fallback = fallback_question(role, dimension, main_index, resume, priors)["question_text"]
+    context = "\n".join(part for part in (resume, sources) if part)
     reason = None
     if not use_model or not (text or "").strip():
         reason = "no_model_text"
@@ -1935,12 +2188,28 @@ def shape_question_text(
             reason = "length_or_overlap"
             result = fallback
         else:
-            result = unique
+            def repair(current: str) -> str:
+                return _llm_repair(
+                    current,
+                    role=role,
+                    dimension=dimension,
+                    technical_rule=technical_rule,
+                    resume=resume,
+                )
+
+            repaired = coerce_acceptable_question(unique, repair, fallback, context)
+            if repaired != unique and repaired == fallback:
+                reason = "quality"
+            result = repaired
     if _role_is_non_technical(role) and is_coding_question(result):
         reason = "coding_for_non_tech"
         safe = fallback if not is_coding_question(fallback) else fallback_question(role, dimension, main_index, "", priors)["question_text"]
         result = safe
-    if result == fallback or reason == "coding_for_non_tech":
+    if not is_acceptable_question(result, context):
+        generic = _generic_question(role, dimension)
+        result = generic if is_acceptable_question(generic, context) else fallback
+        reason = reason or "quality"
+    if result == fallback or reason in {"coding_for_non_tech", "quality"}:
         if reason is None:
             reason = "replaced_with_fallback"
         logger.info("Question fallback reason=%s dimension=%s index=%s", reason, dimension, main_index)
@@ -1965,6 +2234,7 @@ def _polish_question_set(
     for index, question in enumerate(questions, 1):
         raw_type = (question.get("question_type") or "").lower().replace("-", "_").replace(" ", "_")
         dimension = raw_type if raw_type in _FOCUS_BY_DIMENSION else DIMENSIONS[(index - 1) % len(DIMENSIONS)]
+        safe = fallback_question(plan["role_label"], dimension, index, resume_content or "", priors)
         text = shape_question_text(
             question.get("question_text") or "",
             role=plan["role_label"],
@@ -1974,12 +2244,14 @@ def _polish_question_set(
             priors=priors,
             technical_rule=rule,
             use_model=True,
+            sources=jd_content or "",
         )
         item = dict(question)
         item["question_text"] = text
         item["question_type"] = dimension
         item["dimension"] = dimension
         item["main_index"] = index
+        item["fallback"] = text == safe["question_text"] or bool(question.get("fallback"))
         polished.append(item)
         priors.append(text)
     return polished
@@ -2084,6 +2356,7 @@ def _generate_next_main_question(
                         "Ground it in one requirement from that job description, at the level of that role. "
                         "Use one unused matching detail from the resume, written as a grammatical phrase. "
                         "Do not default to a software-engineering question. "
+                        f"{_QUESTION_LANGUAGE_RULES} "
                         "Return JSON with question_text, question_type, assesses, and key_points."
                     ),
                 },
@@ -2101,6 +2374,7 @@ def _generate_next_main_question(
                         "Each resume project, result, or phrase may be used at most once across the 5 questions.\n"
                         "Do not reuse an anchor or closely paraphrase any question already asked.\n"
                         "Do not ask a generic question such as 'tell me about yourself' or 'what is your greatest weakness'.\n"
+                        f"{_QUESTION_LANGUAGE_RULES}\n"
                         f"Role: {plan['role_label']}.\n"
                         f"{technical_rule}\n"
                         f"question_type must be {dimension}.\n"
@@ -2133,6 +2407,7 @@ def _generate_next_main_question(
         priors=priors,
         technical_rule=technical_rule,
         use_model=True,
+        sources=jd_content or "",
     )
     chosen["dimension"] = dimension
     chosen["question_type"] = dimension
@@ -2148,6 +2423,11 @@ def _generate_next_main_question(
             dimension,
             main_index,
         )
+    chosen["fallback"] = bool(fallback_used) or chosen["question_text"] == shaped["question_text"]
+    sources = "\n".join(part for part in (resume_content, jd_content) if part)
+    if not is_acceptable_question(chosen["question_text"], sources):
+        chosen["question_text"] = shaped["question_text"]
+        chosen["fallback"] = True
     summary = observability.summarize_llm(observability.llm_since(mark), prompt_version=PROMPT_VERSION)
     summary["fallback_used"] = fallback_used
     summary["fallback_reason"] = fallback_reason

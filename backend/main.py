@@ -645,11 +645,72 @@ CLOSING_LINE = "That's the end of the interview. Thank you for your time."
 _PLACEHOLDER_NAMES = {"", "unknown candidate", "mock candidate"}
 
 
-def _evaluation(plan: dict) -> list:
-    return [
-        {"id": item["id"], "label": item["label"], "description": item["descriptor"]}
+def _question_dimension(question: dict) -> str:
+    raw = str(question.get("dimension") or question.get("question_type") or "").strip().lower()
+    raw = raw.replace("-", "_").replace(" ", "_")
+    if raw in DIMENSION_LABELS:
+        return raw
+    category = str(question.get("category") or question.get("assesses") or "").strip().lower()
+    for key, label in DIMENSION_LABELS.items():
+        if category == label.lower() or category.replace("-", "_").replace(" ", "_") == key:
+            return key
+    return raw
+
+
+def _evaluation(plan: dict, questions: Optional[list] = None) -> list:
+    """Rubric categories plus the question text that will actually be asked.
+
+    id, label, and description stay so older clients keep working. questions
+    lists every main question for that category, including fallbacks.
+    """
+    grouped = {item["id"]: [] for item in plan.get("dimensions") or []}
+    extras = []
+    for question in questions or []:
+        if question.get("is_follow_up"):
+            continue
+        text = " ".join(str(question.get("question_text") or "").split())
+        if not text:
+            continue
+        entry = {"question_text": text, "fallback": bool(question.get("fallback"))}
+        if question.get("id"):
+            entry["id"] = question["id"]
+        key = _question_dimension(question)
+        if key in grouped:
+            grouped[key].append(entry)
+        else:
+            label = str(question.get("category") or key or "Interview question")
+            extras.append((label, entry))
+    evaluation = [
+        {
+            "id": item["id"],
+            "label": item["label"],
+            "description": item["descriptor"],
+            "questions": grouped.get(item["id"], []),
+        }
         for item in plan.get("dimensions") or []
     ]
+    for label, entry in extras:
+        evaluation.append({"id": label, "label": label, "description": "", "questions": [entry]})
+    return evaluation
+
+
+async def _generated_questions(jd_content: str, resume_content: str):
+    generated = await generate_interview_questions(jd_content or "", resume_content or "")
+    opened = []
+    for item in generated or []:
+        if not str(item.get("question_text") or "").strip():
+            continue
+        opened.append(item)
+        if len(opened) == QUESTION_LIMIT:
+            break
+    return opened
+
+
+def _store_generated(db: Session, session_id: str, generated):
+    stored = _store_questions(db, session_id, generated)
+    for saved, raw in zip(stored, generated):
+        saved["fallback"] = bool(raw.get("fallback"))
+    return stored
 
 
 def _dynamic_target(interview: InterviewSession) -> int:
@@ -865,16 +926,9 @@ async def create_interview_session(
         with _open_trace(interview_session):
             interview_session.trace_id = observability.trace_id_for(session_id)
             interview_session.prompt_version = PROMPT_VERSION
-            first = await generate_next_main_question(
-                job_description.content,
-                candidate_resume.content,
-                [],
-                1,
-                plan["role_family"],
-                [],
-            )
-            _apply_generation_meta(interview_session, observability.recall("question.next"))
-        questions = _store_questions(db, session_id, [first])
+            generated = await _generated_questions(job_description.content, candidate_resume.content)
+            _apply_generation_meta(interview_session, observability.recall("question.generate"))
+        questions = _store_generated(db, session_id, generated)
         db.commit()
         return {
             "interview_id": session_id,
@@ -883,7 +937,7 @@ async def create_interview_session(
             "main_question_target": QUESTION_LIMIT,
             "role_family": plan["role_family"],
             "role_label": plan["role_label"],
-            "evaluation": _evaluation(plan),
+            "evaluation": _evaluation(plan, questions),
             "candidate_name": candidate_resume.candidate_name,
             "job_title": job_description.title,
             "questions": questions,
@@ -1264,16 +1318,9 @@ async def create_mock_interview(
         with _open_trace(interview_session):
             interview_session.trace_id = observability.trace_id_for(session_id)
             interview_session.prompt_version = PROMPT_VERSION
-            first = await generate_next_main_question(
-                jd_content,
-                mock_resume.content,
-                [],
-                1,
-                plan["role_family"],
-                [],
-            )
-            _apply_generation_meta(interview_session, observability.recall("question.next"))
-        questions = _store_questions(db, session_id, [first])
+            generated = await _generated_questions(jd_content, mock_resume.content)
+            _apply_generation_meta(interview_session, observability.recall("question.generate"))
+        questions = _store_generated(db, session_id, generated)
         db.commit()
         return {
             "interview_id": session_id,
@@ -1285,7 +1332,7 @@ async def create_mock_interview(
             "main_question_target": QUESTION_LIMIT,
             "role_family": plan["role_family"],
             "role_label": plan["role_label"],
-            "evaluation": _evaluation(plan),
+            "evaluation": _evaluation(plan, questions),
             "questions": questions,
             "message": "Practice interview created.",
         }
@@ -1544,7 +1591,16 @@ async def process_video(
                 if not question.is_follow_up
             }
             target = _dynamic_target(interview_session)
-            if len(asked_mains) < target:
+            remaining = [
+                question
+                for question in all_questions
+                if question.id not in answered_ids and question.id != current_question.id
+            ]
+            # Questions prepared before the interview are the ones that get asked.
+            # Older interviews that stored only the first question still generate the rest.
+            if remaining:
+                spoken = remaining[0].question_text
+            elif len(asked_mains) < target:
                 covered = []
                 history = []
                 for answer, question in history_rows:

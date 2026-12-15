@@ -21,6 +21,40 @@ const FALLBACK_EVALUATION = [
   { id: "collaboration", label: "Collaboration", description: "Works with the other people the role depends on and handles disagreement without losing the goal." },
 ];
 
+function normalized(value) {
+  return String(value || "").toLowerCase().replace(/[-\s]+/g, "_");
+}
+
+export function questionTexts(item, generated) {
+  const attached = Array.isArray(item?.questions) ? item.questions : [];
+  const fromAttached = attached
+    .map((question) => (typeof question === "string" ? question : question?.question_text))
+    .map((text) => (text || "").trim())
+    .filter(Boolean);
+  if (fromAttached.length) return fromAttached;
+  const id = normalized(item?.id);
+  const label = String(item?.label || "").toLowerCase();
+  return (generated || [])
+    .filter((question) => {
+      if (question?.is_follow_up) return false;
+      const dimension = normalized(question?.dimension || question?.question_type);
+      const category = String(question?.category || "").toLowerCase();
+      return dimension === id || category === label || normalized(category) === id;
+    })
+    .map((question) => (question?.question_text || "").trim())
+    .filter(Boolean);
+}
+
+export function readyRows(evaluation, generated) {
+  return (evaluation || [])
+    .map((item) => ({
+      id: item.id || item.label,
+      label: item.label,
+      lines: questionTexts(item, generated),
+    }))
+    .filter((item) => item.label && item.lines.length);
+}
+
 export default function RecruiterPage() {
   const [access, setAccess] = useState({ auth_required: false });
   const [token, setToken] = useState(getRecruiterToken());
@@ -38,6 +72,7 @@ export default function RecruiterPage() {
   const [resumeFile, setResumeFile] = useState(null);
   const [interviewId, setInterviewId] = useState("");
   const [evaluation, setEvaluation] = useState([]);
+  const [questions, setQuestions] = useState([]);
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [formError, setFormError] = useState("");
@@ -145,6 +180,7 @@ export default function RecruiterPage() {
     setBusy(true);
     setFormError("");
     setReady(false);
+    setQuestions([]);
     try {
       const form = new FormData();
       if (jdFile) form.append("jd_file", jdFile);
@@ -157,6 +193,7 @@ export default function RecruiterPage() {
       });
       setInterviewId(created.data.interview_id);
       setEvaluation(created.data.evaluation?.length ? created.data.evaluation : FALLBACK_EVALUATION);
+      setQuestions(Array.isArray(created.data.questions) ? created.data.questions : []);
       setReady(true);
       loadInterviews();
     } catch (error) {
@@ -196,6 +233,7 @@ export default function RecruiterPage() {
 
   const shareLink = interviewId ? candidateLink(interviewId) : "";
   const dimensions = evaluation.length ? evaluation : FALLBACK_EVALUATION;
+  const asked = readyRows(dimensions, questions);
   const canCreate = Boolean((jdText.trim() || jdFile) && (resumeText.trim() || resumeFile));
 
   return (
@@ -279,14 +317,23 @@ export default function RecruiterPage() {
       {desk === "create" && ready && interviewId && (
         <section className="card ready-card">
           <h2>Interview is ready. Questions are ready.</h2>
-          <p>The candidate will be evaluated on:</p>
+          <p>{asked.length ? "The candidate will be asked:" : "The candidate will be evaluated on:"}</p>
           <ul className="dimension-list">
-            {dimensions.map((item) => (
-              <li key={item.id || item.label}>
-                <strong>{item.label}</strong>
-                <span>{item.description}</span>
-              </li>
-            ))}
+            {asked.length
+              ? asked.map((item) => (
+                  <li key={item.id || item.label}>
+                    <strong>{item.label}</strong>
+                    {item.lines.map((line, index) => (
+                      <span key={`${item.id}-${index}`}>{line}</span>
+                    ))}
+                  </li>
+                ))
+              : dimensions.map((item) => (
+                  <li key={item.id || item.label}>
+                    <strong>{item.label}</strong>
+                    <span>{item.description}</span>
+                  </li>
+                ))}
           </ul>
           <h3>Send this link to the candidate</h3>
           <p className="interview-link-label">Interview link</p>
