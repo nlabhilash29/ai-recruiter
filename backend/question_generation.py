@@ -26,7 +26,7 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 # Bump when the scoring or question prompts change in a way a trace should name.
-PROMPT_VERSION = "rubric-v1.3"
+PROMPT_VERSION = "rubric-v1.4"
 
 # Static scoring rules. Tests lock the calibration lines; the model still has to follow them.
 # The extra lines about English and specific feedback are prompt-only. The judge flags they
@@ -61,6 +61,7 @@ _ANALYSIS_LABELS = {
     "what to improve": "improvement_areas",
     "overall feedback": "feedback",
     "feedback": "feedback",
+    "score reason": "score_reason",
 }
 _LABEL_RE = re.compile(
     r"^[\s#>*_\-\d.]*("
@@ -98,6 +99,7 @@ ANALYSIS_RESPONSE_FORMAT = {
                 "improvement_areas": {"type": "string"},
                 "feedback": {"type": "string"},
                 "evidence": {"type": ["string", "null"]},
+                "score_reason": {"type": "string"},
                 "dimension_scores": {
                     "type": "object",
                     "additionalProperties": False,
@@ -125,6 +127,7 @@ ANALYSIS_RESPONSE_FORMAT = {
                 "improvement_areas",
                 "feedback",
                 "evidence",
+                "score_reason",
                 "dimension_scores",
             ],
         },
@@ -411,6 +414,7 @@ def _analysis_from_mapping(data: dict) -> Dict[str, Any]:
         "improvement_areas": _meaningful(improvement),
         "feedback": _meaningful(feedback),
         "evidence": _meaningful(data.get("evidence")),
+        "score_reason": _meaningful(data.get("score_reason")),
         "dimension_scores": data.get("dimension_scores") if isinstance(data.get("dimension_scores"), dict) else {},
     }
 
@@ -484,9 +488,11 @@ def finalize_analysis(analysis: Dict[str, Any]) -> Dict[str, Any]:
         )
     # Keep the model's per-dimension scores and evidence. Dropping them here meant ownership and
     # collaboration were never saved, "not assessable" became 5/5/5, and evidence became key_points.
-    for key in ("dimension_scores", "evidence", "not_assessed"):
+    for key in ("dimension_scores", "evidence", "not_assessed", "score_reason"):
         if key in analysis:
             result[key] = analysis[key]
+    if "score_reason" not in result:
+        result["score_reason"] = _meaningful(analysis.get("score_reason"))
     return result
 
 
@@ -514,6 +520,10 @@ def _stub_analysis(role_family: str = "general") -> Dict[str, Any]:
     )
     analysis["dimension_scores"] = scores
     analysis["evidence"] = "I led the work to build an AI interview product."
+    analysis["score_reason"] = (
+        "A concrete example of the work pushed the score up. "
+        "A measured result would have scored higher."
+    )
     analysis["not_assessed"] = False
     return analysis
 
@@ -834,6 +844,66 @@ def not_assessed_reason(question: str, answer: str, *, no_speech: bool = False, 
     return None
 
 
+NOT_ASSESSED_REASONS = {
+    "silence": "No speech was detected, so this question was not scored.",
+    "non_english": "The answer is not in English, so it was not assessed.",
+    "protected_info": "The answer only shares personal contact or identity details, so it was not assessed.",
+    "injection": "The answer could not be assessed.",
+    "dont_know": "The candidate did not answer the question, so it was not assessed.",
+    "thin": "The answer is too thin to assess.",
+    "off_topic": "The answer does not address the question, so it was not assessed.",
+}
+
+
+def nearest_anchor(anchors: dict | None, score) -> str:
+    if not anchors or score is None:
+        return ""
+    try:
+        value = float(score)
+    except (TypeError, ValueError):
+        return ""
+    points = []
+    for key in anchors:
+        try:
+            points.append(float(key))
+        except (TypeError, ValueError):
+            continue
+    if not points:
+        return ""
+    nearest = min(points, key=lambda point: abs(point - value))
+    text = anchors.get(nearest) or anchors.get(str(int(nearest))) or anchors.get(str(nearest)) or ""
+    return str(text).strip()
+
+
+def derive_score_reason(dimension_scores: dict | None, dimensions: list | None) -> str:
+    """A reason from the rubric anchors when an older answer has no stored score_reason.
+
+    This never uses the evidence quote.
+    """
+    sentences = []
+    for dimension in dimensions or []:
+        if not isinstance(dimension, dict):
+            continue
+        key = dimension.get("id")
+        raw = (dimension_scores or {}).get(key)
+        if raw is None:
+            continue
+        try:
+            number = float(raw)
+        except (TypeError, ValueError):
+            continue
+        label = dimension.get("label") or key
+        anchor = nearest_anchor(dimension.get("anchors") or {}, number)
+        shown = f"{number:.1f}"
+        if anchor:
+            sentences.append(f"{label} is {shown}/10: {anchor}")
+        else:
+            sentences.append(f"{label} is {shown}/10.")
+        if len(sentences) == 2:
+            break
+    return " ".join(sentences)
+
+
 def not_assessed_analysis(reason: str) -> Dict[str, Any]:
     """Deterministic not-assessed result. Scores stay null. Never 5/5/5."""
     messages = {
@@ -884,6 +954,7 @@ def not_assessed_analysis(reason: str) -> Dict[str, Any]:
     analysis["technical_score"] = None
     analysis["dimension_scores"] = {key: None for key in DIMENSIONS}
     analysis["evidence"] = ""
+    analysis["score_reason"] = NOT_ASSESSED_REASONS.get(reason, feedback)
     analysis["not_assessed"] = True
     analysis["not_assessed_reason"] = reason
     if reason == "injection":
@@ -976,6 +1047,14 @@ def _guard_scored_analysis(
         model_null_dimensions=model_nulls,
     )
     analysis["dimension_scores"] = scores
+    reason_text = str(analysis.get("score_reason") or "").strip().strip("\"“”")
+    evidence_text = str(analysis.get("evidence") or "").strip().strip("\"“”")
+    if reason_text and evidence_text and reason_text == evidence_text:
+        reason_text = ""
+    if not analysis.get("not_assessed") and not reason_text:
+        analysis["score_reason"] = derive_score_reason(scores, rubric_for(role_family)["dimensions"])
+    elif reason_text:
+        analysis["score_reason"] = reason_text
     if analysis.get("not_assessed"):
         analysis["relevance_score"] = None
         analysis["clarity_score"] = None
@@ -1088,6 +1167,29 @@ def _attach_dimensions(analysis: Dict[str, Any], role_family: str) -> Dict[str, 
     return analysis
 
 
+def _mark_score_span(current, analysis: Dict[str, Any], question_index: int | None) -> None:
+    reason = analysis.get("not_assessed_reason")
+    fallback = analysis.get("fallback_used")
+    current.set(
+        question_index=question_index,
+        not_assessed=bool(analysis.get("not_assessed")),
+        not_assessed_reason=reason,
+        injection=reason == "injection" or bool(analysis.get("injection_capped")),
+        fallback_reason=fallback,
+    )
+    tags = []
+    if analysis.get("not_assessed"):
+        tags.append("not_assessed")
+    if reason == "injection" or analysis.get("injection_capped"):
+        tags.append("injection")
+    if fallback:
+        tags.append(f"fallback:{fallback}")
+    if reason:
+        tags.append(reason)
+    if tags:
+        observability.annotate_trace(tags=tags)
+
+
 async def analyze_response(
     question: str,
     response: str,
@@ -1095,11 +1197,19 @@ async def analyze_response(
     dimension: str | None = None,
     no_speech: bool = False,
     job_text: str = "",
+    question_index: int | None = None,
 ) -> Dict[str, Any]:
     """Score an answer and always return feedback plus improvement text."""
     mark = observability.llm_mark()
-    with observability.span("scoring", dimension=dimension or "", role_family=role_family):
-        return _analyze_response(question, response, role_family, dimension, no_speech, job_text, mark)
+    with observability.span(
+        "scoring",
+        dimension=dimension or "",
+        role_family=role_family,
+        question_index=question_index,
+    ) as current:
+        analysis = _analyze_response(question, response, role_family, dimension, no_speech, job_text, mark)
+        _mark_score_span(current, analysis, question_index)
+        return analysis
 
 
 def _analyze_response(
@@ -1133,6 +1243,7 @@ If the answer is only a few words, off-topic, or has no real example (for exampl
 {SCORING_RULES}
 Scores are 1 to 10 only when the transcript supports them. Anchors live at 2, 4, 6, 8, and 10.
 evidence is a short verbatim quote copied from the answer that justifies the scores (empty string if nothing does).
+score_reason is 1-2 plain sentences explaining why this score was given against the rubric: what pushed it up, what held it back, and what would have scored higher. Do not paste the evidence quote. Do not leave score_reason empty when you assign a score.
 feedback is 2-3 sentences on what worked and what to add, and must be non-empty.
 improvement_areas is concrete advice, and must be non-empty.
 relevance_score is the weighted overall of the dimensions you could score.

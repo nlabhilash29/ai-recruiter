@@ -150,6 +150,7 @@ class TraceTests(unittest.TestCase):
         attributes = {item["key"]: item["value"] for item in span["attributes"]}
         self.assertEqual(attributes["langfuse.observation.type"], {"stringValue": "generation"})
         self.assertEqual(attributes["langfuse.session.id"], {"stringValue": "12345678-1234-1234-1234-123456789abc"})
+        self.assertIn("ai-recruiter", attributes["langfuse.trace.tags"]["arrayValue"]["values"][0]["stringValue"])
         self.assertEqual(attributes["gen_ai.request.model"], {"stringValue": "openai/gpt-oss-120b"})
         self.assertEqual(attributes["gen_ai.usage.input_tokens"], {"intValue": "20"})
         self.assertEqual(attributes["gen_ai.usage.output_tokens"], {"intValue": "10"})
@@ -190,6 +191,40 @@ class TraceTests(unittest.TestCase):
         self.assertNotIn("sk-lf-secret", logged)
         self.assertNotIn("pk-lf-public", logged)
 
+    def test_trace_carries_candidate_role_and_question_tags(self):
+        os.environ["LANGFUSE_PUBLIC_KEY"] = "pk-test"
+        os.environ["LANGFUSE_SECRET_KEY"] = "sk-test"
+        os.environ["LANGFUSE_HOST"] = "https://cloud.langfuse.com"
+        posts = []
+
+        def fake_post(url, body, headers, method="POST"):
+            posts.append((url, body))
+            return 200, "{}"
+
+        with patch("observability.post_langfuse", side_effect=fake_post):
+            with observability.interview(
+                "12345678-1234-1234-1234-123456789abc",
+                candidate_name="Ada Lovelace",
+                role_family="sales",
+                role_label="Sales",
+                prompt_version="rubric-v1.3",
+            ):
+                observability.annotate_trace(tags=["not_assessed"])
+                with observability.span("scoring", question_index=2, not_assessed=True, injection=True):
+                    pass
+        envelope = posts[0][1]
+        span = envelope["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+        attributes = {item["key"]: item["value"] for item in span["attributes"]}
+        self.assertEqual(attributes["langfuse.session.id"], {"stringValue": "12345678-1234-1234-1234-123456789abc"})
+        self.assertEqual(attributes["langfuse.user.id"], {"stringValue": "Ada Lovelace"})
+        tags = [item["stringValue"] for item in attributes["langfuse.trace.tags"]["arrayValue"]["values"]]
+        self.assertIn("sales", tags)
+        self.assertIn("rubric-v1.3", tags)
+        self.assertIn("not_assessed", tags)
+        self.assertIn("injection", tags)
+        self.assertIn("question:2", tags)
+        self.assertIn("Ada Lovelace", attributes["langfuse.trace.metadata"]["stringValue"])
+
     def test_trace_url_uses_the_project_traces_path(self):
         os.environ["LANGFUSE_PUBLIC_KEY"] = "pk-test"
         os.environ["LANGFUSE_SECRET_KEY"] = "sk-test"
@@ -218,6 +253,7 @@ class SchemaTests(unittest.TestCase):
         for name in ("trace_id", "prompt_version", "model", "latency_ms", "cost_usd", "fallback_used"):
             self.assertIn(name, response_columns)
             self.assertIn(name, session_columns)
+        self.assertIn("score_reason", response_columns)
 
 
 if __name__ == "__main__":

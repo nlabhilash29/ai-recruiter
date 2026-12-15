@@ -29,10 +29,14 @@ test("opens on the landing page, then the recruiter and candidate tabs", () => {
   expect(screen.queryByRole("link", { name: "Interview" })).not.toBeInTheDocument();
   expect(screen.queryByRole("link", { name: "Candidates" })).not.toBeInTheDocument();
   expect(screen.queryByLabelText(/role family/i)).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /create new interview/i })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /view candidate reports/i })).toBeInTheDocument();
   expect(document.querySelector('input[type="file"]')).toBeNull();
-  const create = screen.getByRole("button", { name: /create interview/i });
+  fireEvent.click(screen.getByRole("button", { name: /create new interview/i }));
+  expect(document.querySelectorAll('input[type="file"]').length).toBe(2);
+  const create = screen.getByRole("button", { name: /^create interview$/i });
   expect(create).toBeDisabled();
-  fireEvent.change(screen.getByLabelText(/job description/i), { target: { value: "Build APIs" } });
+  fireEvent.change(screen.getByLabelText(/^job description$/i), { target: { value: "Build APIs" } });
   expect(create).toBeDisabled();
   fireEvent.change(screen.getByLabelText(/^resume$/i), { target: { value: "Jane Doe" } });
   expect(create).toBeEnabled();

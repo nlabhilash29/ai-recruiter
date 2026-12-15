@@ -55,6 +55,7 @@ _session: contextvars.ContextVar[str | None] = contextvars.ContextVar("obs_sessi
 _stack: contextvars.ContextVar[tuple] = contextvars.ContextVar("obs_stack", default=())
 _llm_log: contextvars.ContextVar[list | None] = contextvars.ContextVar("obs_llm_log", default=None)
 _notes: contextvars.ContextVar[dict | None] = contextvars.ContextVar("obs_notes", default=None)
+_trace_context: contextvars.ContextVar[dict | None] = contextvars.ContextVar("obs_trace_context", default=None)
 
 _queue: queue.Queue | None = None
 _worker_started = False
@@ -322,14 +323,85 @@ def recall(key: str) -> dict | None:
         return None
 
 
+def annotate_trace(**fields) -> None:
+    """Add tags or metadata to the open interview trace. Never raises."""
+    try:
+        current = dict(_trace_context.get() or {})
+        tags = [str(item) for item in (current.get("tags") or []) if item]
+        extra = fields.pop("tags", None) or []
+        if isinstance(extra, str):
+            extra = [extra]
+        for tag in extra:
+            text = str(tag or "").strip()[:80]
+            if text and text not in tags:
+                tags.append(text)
+        for key, value in fields.items():
+            if value is not None:
+                current[key] = value
+        current["tags"] = tags
+        _trace_context.set(current)
+    except Exception:
+        logger.exception("Could not annotate the interview trace")
+
+
+def _trace_tags(attributes: dict) -> list[str]:
+    context = _trace_context.get() or {}
+    tags = ["ai-recruiter"]
+    for value in (context.get("role_family"), context.get("prompt_version")):
+        text = str(value or "").strip()
+        if text and text not in tags:
+            tags.append(text)
+    for tag in context.get("tags") or []:
+        if tag and tag not in tags:
+            tags.append(str(tag))
+    if attributes.get("not_assessed"):
+        if "not_assessed" not in tags:
+            tags.append("not_assessed")
+    if attributes.get("injection"):
+        if "injection" not in tags:
+            tags.append("injection")
+    fallback = attributes.get("fallback_reason") or attributes.get("fallback_used")
+    if fallback:
+        label = f"fallback:{fallback}"
+        if label not in tags:
+            tags.append(label)
+    index = attributes.get("question_index")
+    if index not in (None, ""):
+        label = f"question:{index}"
+        if label not in tags:
+            tags.append(label)
+    return tags
+
+
 @contextmanager
-def interview(interview_id: str) -> Iterator[str]:
-    """Bind later spans to this interview. Safe to use when tracing is off."""
+def interview(
+    interview_id: str,
+    *,
+    candidate_name: str = "",
+    role_family: str = "",
+    role_label: str = "",
+    prompt_version: str = "",
+) -> Iterator[str]:
+    """Bind later spans to this interview. The session id is the interview id."""
     tokens = []
     try:
         tokens.append((_session, _session.set(str(interview_id))))
         tokens.append((_llm_log, _llm_log.set([])))
         tokens.append((_notes, _notes.set({})))
+        tokens.append(
+            (
+                _trace_context,
+                _trace_context.set(
+                    {
+                        "candidate_name": candidate_name or "",
+                        "role_family": role_family or "",
+                        "role_label": role_label or "",
+                        "prompt_version": prompt_version or "",
+                        "tags": [],
+                    }
+                ),
+            )
+        )
         yield trace_id_for(interview_id)
     finally:
         for var, token in reversed(tokens):
@@ -394,8 +466,9 @@ def note_fallback(kind: str, detail: str = "") -> None:
         if current is None:
             return
         safe_detail = mask_text(detail or "")[:300]
-        current.set(fallback_used=kind)
+        current.set(fallback_used=kind, fallback_reason=kind)
         current.event("error", kind=kind, detail=safe_detail)
+        annotate_trace(tags=[f"fallback:{kind}"])
         if kind in {"scoring_unavailable", "default_questions"}:
             current.fail(f"fallback:{kind}")
     except Exception:
@@ -565,12 +638,23 @@ def otel_traces(payload: dict) -> dict:
     strings because OTLP JSON encodes int64 that way. Nulls are omitted.
     """
     attributes = payload.get("attributes") or {}
+    context = _trace_context.get() or {}
     is_generation = payload.get("name") == "llm.chat"
+    metadata = {
+        "candidate_name": context.get("candidate_name") or "",
+        "role_family": context.get("role_family") or "",
+        "role_label": context.get("role_label") or "",
+        "prompt_version": context.get("prompt_version") or "",
+    }
+    if attributes.get("question_index") not in (None, ""):
+        metadata["question_index"] = attributes.get("question_index")
     pairs: dict[str, Any] = {
         "langfuse.observation.type": "generation" if is_generation else "span",
         "langfuse.trace.name": "interview",
-        "langfuse.trace.tags": ["ai-recruiter"],
+        "langfuse.trace.tags": _trace_tags(attributes),
         "langfuse.session.id": payload.get("session_id"),
+        "langfuse.user.id": context.get("candidate_name") or None,
+        "langfuse.trace.metadata": json.dumps({key: value for key, value in metadata.items() if value not in ("", None)}),
         "langfuse.observation.level": "ERROR" if payload.get("status") == "ERROR" else "DEFAULT",
         "langfuse.observation.status_message": payload.get("status_message") or None,
     }

@@ -1,3 +1,4 @@
+import io
 import os
 import uuid
 import logging
@@ -15,6 +16,35 @@ logger = logging.getLogger(__name__)
 # Constants
 MAX_FILE_SIZE = 5 * 1024 * 1024  # 5MB
 ALLOWED_EXTENSIONS = {'.pdf', '.docx', '.txt'}
+
+def extract_upload_text(content: bytes, filename: str) -> str:
+    """Plain text from a PDF, DOCX, or TXT upload. Raises HTTP 400 when it cannot be used."""
+    extension = os.path.splitext(filename or "")[1].lower()
+    if extension not in ALLOWED_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="Attach a PDF, DOCX, or TXT file.")
+    if not content:
+        raise HTTPException(status_code=400, detail="That file was empty.")
+    if len(content) > MAX_FILE_SIZE:
+        raise HTTPException(status_code=400, detail="That file is too large. Please keep it under 5 MB.")
+    try:
+        if extension == ".txt":
+            text = content.decode("utf-8", errors="replace")
+        elif extension == ".pdf":
+            reader = PyPDF2.PdfReader(io.BytesIO(content))
+            text = "\n".join((page.extract_text() or "") for page in reader.pages)
+        else:
+            document = docx.Document(io.BytesIO(content))
+            text = "\n".join(paragraph.text for paragraph in document.paragraphs)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("Could not read %s: %s", extension, exc.__class__.__name__)
+        raise HTTPException(status_code=400, detail="That file could not be read. Attach a PDF, DOCX, or TXT file.")
+    cleaned = " ".join(text.split())
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="No text was found in that file.")
+    return text.strip()
+
 
 def extract_text_from_file(file_path: str) -> Dict[str, Any]:
     """
