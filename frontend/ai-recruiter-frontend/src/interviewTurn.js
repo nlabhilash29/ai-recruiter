@@ -1,12 +1,11 @@
 /**
  * Decides when a hands-free interview may listen, upload, or move on.
  * Playback ending is the only way into listening. Silence uploads once.
- * A no-speech replay can happen once; the same question is not spoken again after that.
+ * No-speech never speaks the question again. It uploads and moves on.
  */
 export function createTurnController() {
   let mode = "idle";
   let questionKey = "";
-  let reprompted = false;
   let uploadedKey = "";
 
   return {
@@ -30,17 +29,7 @@ export function createTurnController() {
         uploadedKey = questionKey;
         return "upload";
       }
-      if (event === "reprompt") {
-        if (reprompted) {
-          mode = "uploading";
-          uploadedKey = questionKey;
-          return "upload-silent";
-        }
-        reprompted = true;
-        mode = "speaking";
-        return "replay";
-      }
-      if (event === "no-speech") {
+      if (event === "reprompt" || event === "no-speech") {
         mode = "uploading";
         uploadedKey = questionKey;
         return "upload-silent";
@@ -59,7 +48,6 @@ export function createTurnController() {
         return "listen";
       }
       questionKey = String(nextKey);
-      reprompted = false;
       mode = "speaking";
       return "play-next";
     },

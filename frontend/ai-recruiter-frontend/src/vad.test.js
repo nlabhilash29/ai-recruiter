@@ -33,11 +33,15 @@ test("silence counts only after speech, and more speech cancels the countdown", 
   expect(closed.event).toBe("silence");
 });
 
-test("no speech re-prompts once, then ends the turn", () => {
+test("two seconds of no speech starts the countdown, then the turn moves on", () => {
   const vad = createVadController({ threshold: 0.05 });
   expect(vad.step(0.01, 0).event).toBe("listening");
-  expect(walk(vad, 0.01, 0, NO_SPEECH_MS).event).toBe("reprompt");
-  vad.markReprompted();
-  expect(vad.step(0.01, 0).event).toBe("listening");
-  expect(walk(vad, 0.01, 0, NO_SPEECH_MS).event).toBe("no-speech");
+  const waiting = walk(vad, 0.01, 0, 1500);
+  expect(waiting.event).toBe("listening");
+  expect(waiting.countdown).toBeNull();
+  const counting = walk(vad, 0.01, 1500, 600);
+  expect(counting.event).toBe("listening");
+  expect(counting.countdown).toBe(2);
+  const done = walk(vad, 0.01, 2100, NO_SPEECH_MS);
+  expect(done.event).toBe("no-speech");
 });
