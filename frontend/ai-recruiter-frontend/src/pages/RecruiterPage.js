@@ -199,7 +199,7 @@ export default function RecruiterPage() {
   const canCreate = Boolean((jdText.trim() || jdFile) && (resumeText.trim() || resumeFile));
 
   return (
-    <div className="page">
+    <div className={desk === "home" ? "page desk-home" : "page"}>
       <ColdStart active={busy} />
       <div className="interview-top">
         <div>
