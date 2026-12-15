@@ -7,6 +7,7 @@ received, and the generator has to reject them.
 
 import json
 import os
+import re
 import unittest
 from unittest.mock import patch
 
@@ -277,8 +278,110 @@ class QuestionQualityTests(unittest.TestCase):
         )
         self.assertNotIn("Abhilash", question["question_text"])
 
+    def test_specific_questions_and_entity_role_phrasing_pass(self):
+        resume = PM_RESUME
+        name = "Abhilash N L"
+        tied_to_the_job = [
+            (
+                "What was the toughest security problem you solved while building the AI Agent Studio trust layer at Freshworks?",
+                "problem_solving",
+            ),
+            (
+                "How did you explain the AI Fluency Score concept to stakeholders at HackerRank who were unfamiliar with AI assessments?",
+                "communication",
+            ),
+            (
+                "What did you personally decide at Freshworks to drive adoption of a new AI capability?",
+                "ownership",
+            ),
+            (
+                "Where did you disagree with security or engineering about the trust layer at Freshworks?",
+                "collaboration",
+            ),
+        ]
+        entity_and_role = [
+            ("What did you decide at Freshworks as a Product Manager?", "ownership"),
+            ("How did you explain AI assessments to stakeholders at HackerRank as a Product Manager?", "communication"),
+            ("How did you measure the AI Fluency Score at HackerRank?", "role_knowledge"),
+        ]
+        for text, dimension in tied_to_the_job:
+            issues = question_quality_issues(text, resume, dimension, name, PM_JD)
+            self.assertEqual(issues, [], text)
+        for text, dimension in entity_and_role:
+            issues = question_quality_issues(text, resume, dimension, name)
+            self.assertEqual(issues, [], text)
 
-PM_JD = "Job Title: Product Manager\nOwn the roadmap and work with design and engineering."
+    def test_question_without_a_job_need_is_rejected_when_a_jd_exists(self):
+        generic = "What unclear problem did you choose to solve as a Product Manager?"
+        self.assertIn("missing_job_need", question_quality_issues(generic, PM_RESUME, "problem_solving", "Abhilash N L", PM_JD))
+        self.assertEqual(question_quality_issues(generic, PM_RESUME, "problem_solving", "Abhilash N L", ""), [])
+
+    def test_fallback_rate_drops_for_specific_questions(self):
+        """Offline comparison of the old slot rule versus the current gate. No model calls."""
+        resume = PM_RESUME
+        name = "Abhilash N L"
+        old_slot = re.compile(
+            r"\b(?:in|at)\s+(?:the\s+)?(?:[A-Za-z0-9][\w'+.-]*\s+){1,6}as an?\s+",
+            re.IGNORECASE,
+        )
+        old_communication = re.compile(
+            r"\b(explain|explaining|explained|align|aligned|persuad|communicat|convince|convinced|message|audience|present|presented)\b",
+            re.I,
+        )
+        samples = [
+            ("What was the toughest security problem you solved while building the AI Agent Studio trust layer at Freshworks?", "problem_solving", False),
+            ("How did you explain the AI Fluency Score concept to stakeholders at HackerRank who were unfamiliar with AI assessments?", "communication", False),
+            ("What did you personally decide at Freshworks to drive adoption of a new AI capability?", "ownership", False),
+            ("Where did you disagree with security or engineering about the trust layer at Freshworks?", "collaboration", False),
+            ("What did you decide at Freshworks as a Product Manager?", "ownership", False),
+            ("How did you explain AI assessments to stakeholders at HackerRank as a Product Manager?", "communication", False),
+            ("How did you secure the $2?", "ownership", True),
+            ("How did you explain a difficult point outside your team in the relevant experience freshworks as a Product Manager?", "communication", True),
+            ("What result in the leading effort invoke best matches your work as a Product Manager?", "problem_solving", True),
+            ("What unclear problem did you choose to solve in the Abhilash N L Product as a Product Manager?", "problem_solving", True),
+            ("What did you personally decide at Currently as a Product Manager?", "ownership", True),
+            ("Where did you disagree with someone you depended on in the AI Agent as a Product Manager?", "collaboration", True),
+            ("What techniques did you apply in the conversational sourcing co-pilot to achieve a 50% reduction in time-to-hire?", "communication", True),
+        ]
+
+        def old_rejected(text, dimension):
+            if old_slot.search(text):
+                return True
+            if dimension == "communication" and not old_communication.search(text):
+                return True
+            if "$2" in text and "million" not in text.lower():
+                return True
+            return False
+
+        before = sum(1 for text, dimension, _bad in samples if old_rejected(text, dimension))
+        after = sum(
+            1
+            for text, dimension, _bad in samples
+            if not is_acceptable_question(text, resume, dimension, name)
+        )
+        still_bad = [
+            text
+            for text, dimension, bad in samples
+            if bad and is_acceptable_question(text, resume, dimension, name)
+        ]
+        self.assertEqual(still_bad, [])
+        self.assertEqual(before, 8)
+        self.assertEqual(after, 7)
+        self.assertLess(after, before)
+        flipped = [
+            text
+            for text, dimension, bad in samples
+            if not bad and old_rejected(text, dimension) and is_acceptable_question(text, resume, dimension, name)
+        ]
+        self.assertEqual(len(flipped), 2)
+
+
+PM_JD = """Job Title: Product Manager
+Launch AI agents for enterprise IT.
+Own adoption of new AI capabilities, including security and trust.
+Explain AI assessments to stakeholders who are unfamiliar with them.
+Work through disagreements with security and engineering.
+"""
 PM_RESUME = """
 Abhilash N L
 abhilash@example.com

@@ -176,7 +176,7 @@ The recruiter report does not link to Langfuse. Use the Langfuse project for tha
 
 1. Set `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, and `LANGFUSE_HOST` on the API. `GET /health` reports `observability.langfuse: true`.
 2. Open the project and filter **Sessions** to the interview id (the same id as the candidate link). Every span on that interview uses that session id.
-3. Filter **Users** by the candidate name, or **Tags** by role family (`sales`, `product_manager`, …), prompt version (`rubric-v1.6`), `not_assessed`, `injection`, `fallback:<reason>`, or `question:<index>`.
+3. Filter **Users** by the candidate name, or **Tags** by role family (`sales`, `product_manager`, …), prompt version (`rubric-v1.7`), `not_assessed`, `injection`, `fallback:<reason>`, or `question:<index>`.
 4. Recruiter thumbs, the score override, and the note are scores on that trace: `recruiter.vote`, `recruiter.reason`, and `recruiter.score_override`.
 
 Confirm the connection without opening the report UI:
