@@ -106,14 +106,12 @@ ANALYSIS_RESPONSE_FORMAT = {
                     "properties": {
                         "problem_solving": {"type": ["number", "null"]},
                         "communication": {"type": ["number", "null"]},
-                        "role_knowledge": {"type": ["number", "null"]},
                         "ownership": {"type": ["number", "null"]},
                         "collaboration": {"type": ["number", "null"]},
                     },
                     "required": [
                         "problem_solving",
                         "communication",
-                        "role_knowledge",
                         "ownership",
                         "collaboration",
                     ],
@@ -500,7 +498,6 @@ def _stub_analysis(role_family: str = "general") -> Dict[str, Any]:
     scores = {
         "problem_solving": 7.5,
         "communication": 8.0,
-        "role_knowledge": 7.0,
         "ownership": 7.0,
         "collaboration": 6.5,
     }
@@ -509,7 +506,7 @@ def _stub_analysis(role_family: str = "general") -> Dict[str, Any]:
         {
             "relevance_score": overall if overall is not None else 7.2,
             "clarity_score": scores["communication"],
-            "technical_score": scores["role_knowledge"],
+            "technical_score": scores["ownership"],
             "key_points": "Described the work, their role, and how they approached it.",
             "improvement_areas": "Add a measurable result and one tradeoff you considered.",
             "feedback": (
@@ -1064,7 +1061,7 @@ def _guard_scored_analysis(
     if overall is not None:
         analysis["relevance_score"] = overall
     analysis["clarity_score"] = scores.get("communication")
-    analysis["technical_score"] = scores.get("role_knowledge")
+    analysis["technical_score"] = scores.get("ownership")
     return analysis
 
 
@@ -1137,9 +1134,11 @@ def _attach_dimensions(analysis: Dict[str, Any], role_family: str) -> Dict[str, 
     # A dimension the model left null stays unassessed. Do not copy a filler score onto it.
     legacy = {
         "communication": analysis.get("clarity_score"),
-        "role_knowledge": analysis.get("technical_score"),
         "problem_solving": analysis.get("relevance_score"),
     }
+    # Older text replies had no dimension object. Technical score was role knowledge.
+    if not raw or "role_knowledge" in raw:
+        legacy["role_knowledge"] = analysis.get("technical_score")
     for key, value in legacy.items():
         if key in raw or scores.get(key) is not None:
             continue
@@ -1149,6 +1148,8 @@ def _attach_dimensions(analysis: Dict[str, Any], role_family: str) -> Dict[str, 
             scores[key] = round(float(value), 1)
     if analysis.get("not_assessed"):
         scores = {key: None for key in DIMENSIONS}
+        if isinstance(raw, dict) and "role_knowledge" in raw:
+            scores["role_knowledge"] = None
         analysis["relevance_score"] = None
         analysis["clarity_score"] = None
         analysis["technical_score"] = None
@@ -1161,7 +1162,7 @@ def _attach_dimensions(analysis: Dict[str, Any], role_family: str) -> Dict[str, 
         if overall is not None:
             analysis["relevance_score"] = overall
         analysis["clarity_score"] = scores.get("communication")
-        analysis["technical_score"] = scores.get("role_knowledge")
+        analysis["technical_score"] = scores.get("ownership")
     # Evidence is a quote from the answer. key_points is a summary, so it is not a substitute.
     analysis["evidence"] = _meaningful(analysis.get("evidence"))
     return analysis
@@ -1247,7 +1248,7 @@ score_reason is 1-2 plain sentences explaining why this score was given against 
 feedback is 2-3 sentences on what worked and what to add, and must be non-empty.
 improvement_areas is concrete advice, and must be non-empty.
 relevance_score is the weighted overall of the dimensions you could score.
-clarity_score copies communication. technical_score copies role_knowledge.
+clarity_score copies communication. technical_score copies ownership. Do not score a role_knowledge dimension.
 
 Role: {plan["role_label"]}
 Primary dimension for this question: {focus}
@@ -1435,10 +1436,9 @@ async def generate_interview_questions(jd_content: str, resume_content: str) -> 
 
 def _generate_interview_questions(jd_content: str, resume_content: str, plan: Dict[str, Any], mark: int) -> List[Dict[str, Any]]:
     try:
-        prompt = f"""Given the job description and resume below, generate EXACTLY 5 interview questions.
-First plan 5 distinct focus areas, each mapped to a different requirement in the job description: strategy, execution, stakeholders, metrics, and a domain skill.
-Then write one question per area, in that order.
-Each resume project, result, or phrase may be used at most once across the 5.
+        prompt = f"""Given the job description and resume below, generate EXACTLY 4 interview questions.
+The four areas, in order, are problem solving, communication, ownership, and collaboration.
+Each resume project, result, or phrase may be used at most once across the 4.
 Each question is one sentence, at most 25 words, and asks only one thing.
 No long preamble that restates the resume. A brief anchor clause is fine, such as "At HackerRank you built the AI Fluency Score."
 No multi-part questions, and no second ask such as "and how", "and what", or "and why".
@@ -1449,12 +1449,11 @@ Never mention the candidate's name. Never use Currently, Present, Now, or a mont
 A communication question must ask how they explained, aligned, or persuaded. Do not ask a metrics question in that slot.
 Example for communication: {_FEW_SHOT_BY_DIMENSION["communication"]}
 Example for problem_solving: {_FEW_SHOT_BY_DIMENSION["problem_solving"]}
-Example for role_knowledge: {_FEW_SHOT_BY_DIMENSION["role_knowledge"]}
 Example for ownership: {_FEW_SHOT_BY_DIMENSION["ownership"]}
 Example for collaboration: {_FEW_SHOT_BY_DIMENSION["collaboration"]}
 {entity_brief(extract_entities(resume_content, jd_content))}
-question_type must be one of: problem_solving, communication, role_knowledge, ownership, collaboration.
-Use problem_solving, then communication, then role_knowledge, then ownership, then collaboration, one question each.
+question_type must be one of: problem_solving, communication, ownership, collaboration.
+Write one question for each, in that order. Do not write a role-knowledge question.
 key_points is a short string of 3-4 things to listen for.
 
 Job Description:
@@ -1487,10 +1486,10 @@ Resume:
                 )
                 payload = _try_json(raw)
                 questions = _questions_from_payload(payload) if payload else []
-                if len(questions) != 5:
+                if len(questions) != len(DIMENSIONS):
                     questions = parse_generated_questions(raw)
-                if len(questions) == 5 and all(validate_question(q) for q in questions):
-                    logger.info("Successfully generated 5 valid questions")
+                if len(questions) == len(DIMENSIONS) and all(validate_question(q) for q in questions):
+                    logger.info("Successfully generated %s valid questions", len(DIMENSIONS))
                     polished = _polish_question_set(questions, jd_content, resume_content)
                     _remember_questions(mark, None)
                     return polished
@@ -1500,7 +1499,7 @@ Resume:
                 if attempt == max_attempts - 1:
                     raise
         logger.warning("Could not generate valid questions, using defaults")
-        observability.note_fallback("default_questions", "question generation did not return 5 valid questions")
+        observability.note_fallback("default_questions", "question generation did not return 4 valid questions")
         _remember_questions(mark, "default_questions")
         return get_default_questions(plan["role_label"], resume_content)
     except Exception as exc:
@@ -2201,7 +2200,7 @@ def fallback_question(
 
 def get_default_questions(role_label: str = "this role", resume_content: str = "") -> List[Dict[str, Any]]:
     logger.info("Using role-shaped fallback questions")
-    dimensions = ["problem_solving", "communication", "role_knowledge", "ownership", "collaboration"]
+    dimensions = list(DIMENSIONS)
     questions = []
     priors: List[str] = []
     for index, dimension in enumerate(dimensions, 1):
@@ -2627,10 +2626,9 @@ def _generate_next_main_question(
                 {
                     "role": "user",
                     "content": (
-                        "First, keep this plan of 5 distinct focus areas, each mapped to a different "
-                        "requirement in the job description: strategy, execution, stakeholders, metrics, "
-                        "and a domain skill.\n"
-                        f"Write only question {main_index} of 5. Its focus is {focus}: {blurb}.\n"
+                        "The interview has 4 questions: problem solving, communication, ownership, and collaboration. "
+                        "There is no role-knowledge question.\n"
+                        f"Write only question {main_index} of 4. Its focus is {focus}: {blurb}.\n"
                         "One sentence, at most 25 words, one ask, one question mark.\n"
                         "No second ask, and no \"and how\", \"and what\", or \"and why\".\n"
                         "Write the whole question yourself. Do not fill a template and do not write "

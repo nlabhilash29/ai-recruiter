@@ -16,7 +16,6 @@ import CopyButton from "../components/CopyButton";
 const FALLBACK_EVALUATION = [
   { id: "problem_solving", label: "Problem solving", description: "Turns an unclear situation into options, chooses one, and says how they would know it worked." },
   { id: "communication", label: "Communication", description: "Makes the point easy to follow and backs it with a concrete example." },
-  { id: "role_knowledge", label: "Role knowledge", description: "Shows sound judgment about the work this role actually does." },
   { id: "ownership", label: "Ownership and impact", description: "Names what they personally decided or did, and the result that followed." },
   { id: "collaboration", label: "Collaboration", description: "Works with the other people the role depends on and handles disagreement without losing the goal." },
 ];

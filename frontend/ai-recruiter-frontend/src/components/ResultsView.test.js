@@ -14,6 +14,39 @@ const rubric = {
   ],
 };
 
+test("an older report still shows a role knowledge score", () => {
+  render(
+    <ResultsView
+      report={{
+        candidate: { name: "Ada Lovelace" },
+        job_description: { title: "Product Manager" },
+        interview_summary: { overall_recommendation: "Yes — advance" },
+        scoring: {
+          overall_score: 8,
+          dimension_scores: { role_knowledge: 8, problem_solving: 7 },
+          rubric: {
+            dimensions: [
+              { id: "role_knowledge", label: "Role knowledge", weight: 20, descriptor: "Shows judgment about the work." },
+              { id: "problem_solving", label: "Problem solving", weight: 25, descriptor: "How they frame problems." },
+            ],
+          },
+          legacy: false,
+        },
+        questions: [
+          {
+            id: "q1",
+            question_text: "How did you measure the impact of the AI Fluency Score?",
+            dimension: "role_knowledge",
+            responses: [{ response_text: "We tracked usage weekly.", dimension_scores: { role_knowledge: 8 }, score: 8 }],
+          },
+        ],
+      }}
+    />
+  );
+  expect(screen.getByText("Role knowledge")).toBeInTheDocument();
+  expect(screen.getByText("How did you measure the impact of the AI Fluency Score?")).toBeInTheDocument();
+});
+
 test("an interview with no assessable answers says Not assessed, never 0.0", () => {
   render(
     <ResultsView

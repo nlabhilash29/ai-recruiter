@@ -26,7 +26,7 @@ class RubricTests(unittest.TestCase):
     def test_explicit_role_beats_a_title_guess(self):
         plan = rubric_for("sales")
         self.assertEqual(plan["role_family"], "sales")
-        self.assertEqual(plan["weights"]["communication"], 25)
+        self.assertEqual(plan["weights"]["communication"], 31)
         inferred = rubric_for("Forward Deployed Engineer, payments")
         self.assertEqual(inferred["role_family"], "forward_deployed_engineer")
         self.assertEqual(
@@ -98,6 +98,25 @@ class RubricTests(unittest.TestCase):
                 lowered = text.lower()
                 for word in banned:
                     self.assertNotIn(word, lowered)
+
+    def test_old_role_knowledge_score_still_aggregates(self):
+        self.assertNotIn("role_knowledge", DIMENSIONS)
+        self.assertNotIn("role_knowledge", rubric_for("product_manager")["weights"])
+        rolled = aggregate(
+            [
+                {
+                    "problem_solving": 8,
+                    "communication": 7,
+                    "ownership": 8,
+                    "collaboration": 6,
+                    "role_knowledge": 9,
+                }
+            ],
+            "general",
+        )
+        self.assertEqual(rolled["dimensions"]["role_knowledge"], 9)
+        self.assertEqual(rolled["dimensions"]["communication"], 7)
+        self.assertIn("advance", rolled["recommendation"].lower())
 
     def test_fallback_questions_follow_the_role_not_a_coding_script(self):
         question = fallback_question(

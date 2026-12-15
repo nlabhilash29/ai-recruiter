@@ -639,7 +639,9 @@ async def upload_resume(
         await file.close()
 
 
-QUESTION_LIMIT = 5
+QUESTION_LIMIT = 4
+# Interviews created before role knowledge was removed stored five questions.
+_LEGACY_QUESTION_CAP = 5
 DOCUMENTS_REQUIRED = "A job description and a resume are both required."
 CLOSING_LINE = "That's the end of the interview. Thank you for your time."
 _PLACEHOLDER_NAMES = {"", "unknown candidate", "mock candidate"}
@@ -714,12 +716,12 @@ def _store_generated(db: Session, session_id: str, generated):
 
 
 def _dynamic_target(interview: InterviewSession) -> int:
-    """New interviews are five questions. Older rows keep a smaller stored count, never more than five."""
+    """New interviews are four questions. An older row may still store five, including role knowledge."""
     try:
         stored = int(interview.main_question_target or QUESTION_LIMIT)
     except (TypeError, ValueError):
         stored = QUESTION_LIMIT
-    return max(1, min(stored, QUESTION_LIMIT))
+    return max(1, min(stored, _LEGACY_QUESTION_CAP))
 
 
 def _question_payload(question: InterviewQuestion) -> dict:
@@ -1575,7 +1577,7 @@ async def process_video(
         mode = interview_session.question_mode or "preset"
         resume = interview_session.candidate_resume
         spoken = None
-        # New interviews are five main questions. A follow-up already stored on an older
+        # New interviews are four main questions. A follow-up already stored on an older
         # interview is still asked, and no new follow-up is added.
         if mode == "dynamic":
             history_rows = (

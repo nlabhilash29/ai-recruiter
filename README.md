@@ -30,7 +30,7 @@ The Render service is on the free plan and sleeps when idle. The first request c
 - Microphone and camera check, including a short room-noise calibration. Only audio is recorded and transcribed. The camera is a framing preview and is not uploaded.
 - One **Begin interview** click unlocks audio. After that there are no Start, Stop, Re-record, or Submit buttons. The interviewer speaks, then listens. About 2.8 seconds of silence after speech ends the answer. A live microphone level, "Listening…", and "Moving on in 2…" keep the state obvious. Resumed speech cancels the countdown.
 - No speech for about 15 seconds replays the question once, then moves on without a score. Answers stop before the 5 MB upload limit. After the last answer the interviewer says goodbye, and a Go back button returns to the Candidate tab.
-- Every new interview is five AI-generated questions. "Question X of 5" counts those questions. Older interviews that stored a different count or a fixed list still play.
+- Every new interview is four AI-generated questions: problem solving, communication, ownership and impact, and collaboration. "Question X of 4" counts those questions. Older interviews that stored five questions, including role knowledge, still play and their reports still show that score.
 
 **Recruiter area**
 

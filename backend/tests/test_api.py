@@ -166,10 +166,10 @@ class RecruiterDocumentFlowTests(unittest.TestCase):
         interview_id = created.json()["interview_id"]
         self.assertEqual(created.json()["question_mode"], "dynamic")
         self.assertEqual(created.json()["status"], "ready")
-        self.assertEqual(created.json()["main_question_target"], 5)
+        self.assertEqual(created.json()["main_question_target"], 4)
         self.assertEqual(created.json()["role_family"], "software_developer")
-        self.assertEqual(len(created.json()["questions"]), 5)
-        self.assertEqual(len(created.json()["evaluation"]), 5)
+        self.assertEqual(len(created.json()["questions"]), 4)
+        self.assertEqual(len(created.json()["evaluation"]), 4)
         shown = []
         for item in created.json()["evaluation"]:
             self.assertTrue(item["id"])
@@ -276,10 +276,10 @@ class InterviewLoopTests(unittest.TestCase):
         self.assertEqual(created.status_code, 200, created.text)
         interview_id = created.json()["interview_id"]
         self.assertEqual(created.json()["question_mode"], "dynamic")
-        self.assertEqual(created.json()["main_question_target"], 5)
-        self.assertEqual(len(created.json()["questions"]), 5)
+        self.assertEqual(created.json()["main_question_target"], 4)
+        self.assertEqual(len(created.json()["questions"]), 4)
 
-        for expected_answer_count in range(1, 6):
+        for expected_answer_count in range(1, 5):
             answer = client.post(
                 "/talk-video",
                 data={"interview_id": interview_id},
@@ -298,7 +298,7 @@ class InterviewLoopTests(unittest.TestCase):
         body = details.json()
         self.assertEqual(body["status"], "completed")
         self.assertEqual(body["candidate"]["name"], "Alex Rivera")
-        self.assertEqual(len(body["questions"]), 5)
+        self.assertEqual(len(body["questions"]), 4)
         self.assertTrue(all(question["responses"] for question in body["questions"]))
         self.assertGreater(body["scoring"]["cultural_fit_score"], 0)
         self.assertGreater(body["scoring"]["technical_score"], 0)
@@ -332,7 +332,7 @@ class InterviewLoopTests(unittest.TestCase):
         self.assertEqual(answer.headers["x-answered-questions"], "1")
         session = client.get(f"/interview/{interview_id}/session")
         self.assertEqual(session.json()["current_question"]["main_index"], 2)
-        self.assertEqual(session.json()["current_question"]["progress_label"], "Question 2 of 5")
+        self.assertEqual(session.json()["current_question"]["progress_label"], "Question 2 of 4")
         self.assertIn("no-store", session.headers.get("cache-control", ""))
         report = client.get(f"/interview/{interview_id}/results")
         response = report.json()["questions"][0]["responses"][0]
@@ -362,7 +362,7 @@ class InterviewLoopTests(unittest.TestCase):
         self.assertEqual(session.status_code, 200, session.text)
         current = session.json()["current_question"]
         self.assertEqual(current["main_index"], 2)
-        self.assertEqual(current["progress_label"], "Question 2 of 5")
+        self.assertEqual(current["progress_label"], "Question 2 of 4")
         self.assertNotEqual(current["id"], first_id)
         self.assertNotEqual(current["question_text"], created.json()["questions"][0]["question_text"])
         self.assertIn("no-store", session.headers.get("cache-control", ""))
@@ -382,10 +382,10 @@ class InterviewLoopTests(unittest.TestCase):
         )
         self.assertEqual(created.status_code, 200, created.text)
         self.assertEqual(created.json()["question_mode"], "dynamic")
-        self.assertEqual(created.json()["main_question_target"], 5)
+        self.assertEqual(created.json()["main_question_target"], 4)
         self.assertEqual(created.json()["role_family"], "product_manager")
-        self.assertEqual(len(created.json()["questions"]), 5)
-        self.assertEqual(len(created.json()["evaluation"]), 5)
+        self.assertEqual(len(created.json()["questions"]), 4)
+        self.assertEqual(len(created.json()["evaluation"]), 4)
         shown = []
         for item in created.json()["evaluation"]:
             self.assertTrue(item["id"])
@@ -485,7 +485,7 @@ class InterviewLoopTests(unittest.TestCase):
         )
         self.assertEqual(created.status_code, 200, created.text)
         self.assertEqual(created.json()["question_mode"], "dynamic")
-        self.assertEqual(created.json()["main_question_target"], 5)
+        self.assertEqual(created.json()["main_question_target"], 4)
         self.assertEqual(created.json()["candidate_name"], "Jane Doe")
         self.assertEqual(created.json()["job_title"], "Backend Engineer")
 
@@ -540,7 +540,6 @@ class InterviewLoopTests(unittest.TestCase):
         self.assertEqual([item["id"] for item in evaluation], [
             "problem_solving",
             "communication",
-            "role_knowledge",
             "ownership",
             "collaboration",
         ])
@@ -558,7 +557,7 @@ class InterviewLoopTests(unittest.TestCase):
         communication = evaluation[1]
         self.assertEqual(len(communication["questions"]), 1)
         self.assertTrue(communication["questions"][0]["fallback"])
-        self.assertEqual(evaluation[2]["questions"], [])
+        self.assertEqual(evaluation[3]["questions"], [])
 
     def test_video_requires_openai_key_when_stub_is_off(self):
         previous = os.environ.get("AI_STUB")

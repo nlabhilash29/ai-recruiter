@@ -13,13 +13,15 @@ from __future__ import annotations
 
 import re
 
+# Role knowledge used to be a fifth question. New interviews do not ask or weight it.
+# Labels and anchors stay so an older interview that stored that answer can still be shown.
 DIMENSIONS = (
     "problem_solving",
     "communication",
-    "role_knowledge",
     "ownership",
     "collaboration",
 )
+LEGACY_DIMENSIONS = ("role_knowledge",)
 
 DIMENSION_LABELS = {
     "problem_solving": "Problem solving",
@@ -29,42 +31,37 @@ DIMENSION_LABELS = {
     "collaboration": "Collaboration",
 }
 
-# Percent weights. Each row sums to 100.
+# Percent weights. Each row sums to 100. Role knowledge is not weighted for new interviews.
 ROLE_WEIGHTS = {
     "software_developer": {
-        "problem_solving": 25,
-        "communication": 15,
-        "role_knowledge": 30,
-        "ownership": 20,
-        "collaboration": 10,
+        "problem_solving": 36,
+        "communication": 21,
+        "ownership": 29,
+        "collaboration": 14,
     },
     "forward_deployed_engineer": {
-        "problem_solving": 25,
-        "communication": 20,
-        "role_knowledge": 20,
-        "ownership": 20,
-        "collaboration": 15,
+        "problem_solving": 31,
+        "communication": 25,
+        "ownership": 25,
+        "collaboration": 19,
     },
     "product_manager": {
-        "problem_solving": 25,
-        "communication": 20,
-        "role_knowledge": 20,
-        "ownership": 25,
-        "collaboration": 10,
+        "problem_solving": 31,
+        "communication": 25,
+        "ownership": 31,
+        "collaboration": 13,
     },
     "sales": {
-        "problem_solving": 15,
-        "communication": 25,
-        "role_knowledge": 20,
-        "ownership": 25,
-        "collaboration": 15,
+        "problem_solving": 19,
+        "communication": 31,
+        "ownership": 31,
+        "collaboration": 19,
     },
     "general": {
-        "problem_solving": 20,
-        "communication": 20,
-        "role_knowledge": 25,
-        "ownership": 20,
-        "collaboration": 15,
+        "problem_solving": 27,
+        "communication": 27,
+        "ownership": 26,
+        "collaboration": 20,
     },
 }
 
@@ -287,10 +284,13 @@ def _number(value):
 
 
 def clean_dimension_scores(raw) -> dict:
-    source = raw or {}
-    if not isinstance(source, dict):
-        return {key: None for key in DIMENSIONS}
-    return {key: _number(source.get(key)) for key in DIMENSIONS}
+    source = raw if isinstance(raw, dict) else {}
+    cleaned = {key: _number(source.get(key)) for key in DIMENSIONS}
+    # An older answer may still carry a role-knowledge score. Keep it so the report can show it.
+    for key in LEGACY_DIMENSIONS:
+        if key in source:
+            cleaned[key] = _number(source.get(key))
+    return cleaned
 
 
 def weighted_overall(scores: dict, role: str | None):
@@ -345,11 +345,12 @@ def aggregate(per_answer: list[dict], role: str | None) -> dict:
     unassessed = 0
     for scores in per_answer:
         cleaned = clean_dimension_scores(scores)
-        if all(value is None for value in cleaned.values()):
+        active = [cleaned.get(key) for key in DIMENSIONS]
+        if all(value is None for value in active):
             unassessed += 1
         for key, value in cleaned.items():
             if value is not None:
-                buckets[key].append(value)
+                buckets.setdefault(key, []).append(value)
     averaged = {
         key: round(sum(values) / len(values), 1) if values else None
         for key, values in buckets.items()

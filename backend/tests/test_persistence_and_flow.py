@@ -142,7 +142,7 @@ class InterviewFlowTests(unittest.TestCase):
         token = login.json()["token"]
         headers = {"Authorization": f"Bearer {token}"}
 
-        for expected in range(1, 6):
+        for expected in range(1, 5):
             answer = self.client.post(
                 "/talk-video",
                 data={"interview_id": interview_id},
@@ -166,7 +166,7 @@ class InterviewFlowTests(unittest.TestCase):
         self.assertEqual(payload["status"], "completed")
         self.assertIsNotNone(payload["scoring"]["overall_score"])
         self.assertIsNotNone(payload["scoring"]["cultural_fit_score"])
-        self.assertEqual(len(payload["questions"]), 5)
+        self.assertEqual(len(payload["questions"]), 4)
         for question in payload["questions"]:
             response = question["responses"][0]
             self.assertTrue(response["ai_feedback"].strip())
@@ -201,7 +201,7 @@ class InterviewFlowTests(unittest.TestCase):
         )
         self.assertEqual(created.status_code, 200, created.text)
         interview_id = created.json()["interview_id"]
-        for _ in range(5):
+        for _ in range(4):
             answer = self.client.post("/talk-video", data={"interview_id": interview_id, "no_speech": "true"})
             self.assertEqual(answer.status_code, 200, answer.text)
 
