@@ -113,6 +113,14 @@ class FeedbackBody(BaseModel):
     note: Optional[str] = None
 
 
+class TurnEventBody(BaseModel):
+    event: str
+    detail: str = ""
+
+
+_TURN_EVENTS = {"listening_started", "playback_failed", "upload_started"}
+
+
 FEEDBACK_REASONS = {
     "score_too_high",
     "score_too_low",
@@ -1114,6 +1122,18 @@ async def speak_current_question(interview_id: str, db: Session = Depends(get_db
         observability.annotate_trace(tags=[f"question:{view['current_question'].get('main_index') or 1}"])
         audio_output = text_to_speech(view["current_question"]["question_text"])
     return StreamingResponse(iter([audio_output]), media_type="audio/mpeg")
+
+
+@app.post("/interview/{interview_id}/event")
+async def record_turn_event(interview_id: str, body: TurnEventBody, db: Session = Depends(get_db)):
+    """Client ping for where a turn stopped. The detail is a short reason, not the question."""
+    interview = _get_interview_or_404(db, interview_id)
+    event = " ".join((body.event or "").split()).lower()
+    if event not in _TURN_EVENTS:
+        raise HTTPException(status_code=400, detail="Unknown interview event.")
+    detail = " ".join((body.detail or "").split())[:120]
+    logger.info("Interview turn event interview=%s event=%s detail=%s", interview.id, event, detail)
+    return {"ok": True}
 
 
 def _can_edit_questions(interview: InterviewSession) -> bool:

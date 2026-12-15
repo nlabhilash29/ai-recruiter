@@ -126,6 +126,20 @@ class InterviewFlowTests(unittest.TestCase):
         self.assertEqual(spoken.status_code, 200, spoken.text)
         self.assertGreater(len(spoken.content), 100)
 
+        with self.assertLogs("main", level="INFO") as captured:
+            event = self.client.post(
+                f"/interview/{interview_id}/event",
+                json={"event": "playback_failed", "detail": "stalled"},
+            )
+        self.assertEqual(event.status_code, 200, event.text)
+        self.assertTrue(event.json()["ok"])
+        self.assertTrue(any("playback_failed" in line and "stalled" in line for line in captured.output))
+        unknown = self.client.post(
+            f"/interview/{interview_id}/event",
+            json={"event": "done_answering"},
+        )
+        self.assertEqual(unknown.status_code, 400)
+
         anonymous = self.client.get("/interview/search")
         self.assertEqual(anonymous.status_code, 200)
 

@@ -26,7 +26,7 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 # Bump when the scoring or question prompts change in a way a trace should name.
-PROMPT_VERSION = "rubric-v1.8"
+PROMPT_VERSION = "rubric-v1.9"
 
 # Static scoring rules. Tests lock the calibration lines; the model still has to follow them.
 # The extra lines about English and specific feedback are prompt-only. The judge flags they
@@ -234,6 +234,20 @@ def _usage_counts(response) -> Dict[str, Optional[int]]:
     return {"input": input_tokens, "output": output_tokens, "total": total_tokens}
 
 
+_RATE_LIMIT_WAITS = (0.4, 1.2, 2.5)
+
+
+def _is_rate_limited(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None)
+    if status == 429:
+        return True
+    response = getattr(exc, "response", None)
+    if getattr(response, "status_code", None) == 429:
+        return True
+    text = str(exc).lower()
+    return "429" in text or "rate limit" in text or "too many requests" in text
+
+
 def complete_chat(
     messages: List[Dict[str, str]],
     *,
@@ -259,6 +273,7 @@ def complete_chat(
 
     last_error: Optional[Exception] = None
     attempt = 0
+    rate_retries = 0
     for fmt in formats:
         path = _format_name(fmt)
         payloads = []
@@ -284,62 +299,73 @@ def complete_chat(
         payloads.append(legacy)
 
         for payload in payloads:
-            attempt += 1
-            started = time.perf_counter()
-            try:
-                with observability.span(
-                    "llm.chat",
-                    model=GROQ_MODEL,
-                    format_path=path,
-                    attempt=attempt,
-                    prompt_version=PROMPT_VERSION,
-                ) as current:
-                    current.set(prompt=messages, reasoning_effort=payload.get("reasoning_effort") or "omitted")
-                    response = client.chat.completions.create(**payload)
-                    latency_ms = int(round((time.perf_counter() - started) * 1000))
-                    text = _message_text(response.choices[0].message)
-                    usage = _usage_counts(response)
-                    cost = observability.estimate_cost(GROQ_MODEL, usage.get("input"), usage.get("output"))
-                    current.set(
-                        reply=text,
-                        latency_ms=latency_ms,
-                        cost_usd=cost,
-                        input_tokens=usage.get("input"),
-                        output_tokens=usage.get("output"),
-                        total_tokens=usage.get("total"),
-                        ok=bool(text),
-                    )
-                    if response_format and path != preferred:
-                        current.event("fallback", kind="structured_output", path=path, attempt=attempt)
-                    if not text:
-                        current.event("error", kind="empty_completion", detail="model returned an empty completion")
+            while True:
+                attempt += 1
+                started = time.perf_counter()
+                try:
+                    with observability.span(
+                        "llm.chat",
+                        model=GROQ_MODEL,
+                        format_path=path,
+                        attempt=attempt,
+                        prompt_version=PROMPT_VERSION,
+                    ) as current:
+                        current.set(prompt=messages, reasoning_effort=payload.get("reasoning_effort") or "omitted")
+                        response = client.chat.completions.create(**payload)
+                        latency_ms = int(round((time.perf_counter() - started) * 1000))
+                        text = _message_text(response.choices[0].message)
+                        usage = _usage_counts(response)
+                        cost = observability.estimate_cost(GROQ_MODEL, usage.get("input"), usage.get("output"))
+                        current.set(
+                            reply=text,
+                            latency_ms=latency_ms,
+                            cost_usd=cost,
+                            input_tokens=usage.get("input"),
+                            output_tokens=usage.get("output"),
+                            total_tokens=usage.get("total"),
+                            ok=bool(text),
+                        )
+                        if response_format and path != preferred:
+                            current.event("fallback", kind="structured_output", path=path, attempt=attempt)
+                        if not text:
+                            current.event("error", kind="empty_completion", detail="model returned an empty completion")
+                        observability.remember_llm(
+                            {
+                                "model": GROQ_MODEL,
+                                "latency_ms": latency_ms,
+                                "cost_usd": cost,
+                                "ok": bool(text),
+                                "format_path": path,
+                                "attempt": attempt,
+                            }
+                        )
+                        if text:
+                            return text
+                        last_error = ValueError("Model returned an empty completion")
+                        logger.warning("Empty completion from %s", GROQ_MODEL)
+                    break
+                except Exception as exc:
+                    last_error = exc
+                    if _is_rate_limited(exc) and rate_retries < len(_RATE_LIMIT_WAITS):
+                        delay = _RATE_LIMIT_WAITS[rate_retries]
+                        rate_retries += 1
+                        logger.warning("Groq rate limited (429); backing off %.1fs", delay)
+                        time.sleep(delay)
+                        continue
+                    logger.warning("Groq completion attempt failed: %s", exc)
                     observability.remember_llm(
                         {
                             "model": GROQ_MODEL,
-                            "latency_ms": latency_ms,
-                            "cost_usd": cost,
-                            "ok": bool(text),
+                            "latency_ms": int(round((time.perf_counter() - started) * 1000)),
+                            "cost_usd": None,
+                            "ok": False,
                             "format_path": path,
                             "attempt": attempt,
                         }
                     )
-                    if text:
-                        return text
-                    last_error = ValueError("Model returned an empty completion")
-                    logger.warning("Empty completion from %s", GROQ_MODEL)
-            except Exception as exc:
-                last_error = exc
-                logger.warning("Groq completion attempt failed: %s", exc)
-                observability.remember_llm(
-                    {
-                        "model": GROQ_MODEL,
-                        "latency_ms": int(round((time.perf_counter() - started) * 1000)),
-                        "cost_usd": None,
-                        "ok": False,
-                        "format_path": path,
-                        "attempt": attempt,
-                    }
-                )
+                    if _is_rate_limited(exc):
+                        raise
+                    break
     if last_error:
         raise last_error
     raise ValueError("Model returned an empty completion")
@@ -2002,32 +2028,165 @@ def _phrase_is_verified(phrase: str, entities: List[ResumeEntity]) -> bool:
     return False
 
 
-def extract_job_needs(job_text: str) -> List[str]:
-    """Short responsibility, skill, or challenge phrases from a job description."""
-    needs = []
-    seen = set()
+_PREFERRED_NEED_HEADINGS = {
+    "responsibilities", "responsibility", "key responsibilities", "your responsibilities",
+    "requirements", "requirement", "qualifications", "qualification",
+    "what you will do", "what you'll do", "what youll do",
+    "in this role", "the role", "duties", "your role",
+}
+_SKIP_NEED_HEADINGS = {
+    "about", "about the job", "about us", "about the company", "about the team",
+    "company", "our company", "culture", "our culture", "the team", "team",
+    "location", "locations", "where we work", "perks", "benefits", "what we offer",
+    "who we are", "why join", "our mission", "life at", "compensation",
+}
+_CULTURE_LINE = re.compile(
+    r"\b(?:the team operates|close proximity|fostering strong|our culture|we offer|"
+    r"headquartered|who we are|join our team|unlimited pto)\b",
+    re.IGNORECASE,
+)
+_NEED_VERBS = {
+    "own", "explain", "decide", "work", "launch", "design", "partner", "build", "ship",
+    "drive", "measure", "lead", "manage", "create", "define", "collaborate", "present",
+    "write", "run", "deliver", "improve", "support", "ensure", "identify", "resolve",
+    "troubleshoot", "negotiate", "align", "communicate", "prioritize", "prioritise",
+    "develop", "implement", "coordinate", "facilitate", "analyze", "analyse", "review",
+    "establish", "maintain", "monitor", "evaluate", "influence", "guide", "plan",
+}
+_NEED_SLOT = {
+    "problem_solving": 0,
+    "communication": 1,
+    "ownership": 2,
+    "collaboration": 3,
+    "role_knowledge": 0,
+}
+
+
+def _need_heading(line: str) -> str:
+    key = re.sub(r"[^a-z' ]", "", (line or "").strip().rstrip(":").lower()).strip()
+    if not key or len(key.split()) > 6:
+        return ""
+    if key in _PREFERRED_NEED_HEADINGS or key in _SKIP_NEED_HEADINGS:
+        return key
+    return ""
+
+
+def _gerund(word: str) -> str:
+    lower = re.sub(r"[^a-z]", "", (word or "").lower())
+    if not lower:
+        return (word or "").lower()
+    if lower.endswith("ing"):
+        return lower
+    if lower.endswith("ie"):
+        return lower[:-2] + "ying"
+    if lower.endswith("e") and not lower.endswith("ee"):
+        return lower[:-1] + "ing"
+    if re.fullmatch(r"[a-z]*[aeiou][bcdfghjklmnpqrstvwxz]", lower) and len(lower) <= 4:
+        return lower + lower[-1] + "ing"
+    return lower + "ing"
+
+
+def _concise_need(text: str) -> str:
+    """A short verb phrase. Long bullets are trimmed, not dropped."""
+    phrase = re.sub(r"^[\-\u2022*\d.)\s]+", "", text or "").strip()
+    phrase = " ".join(phrase.split()).strip(" ,;:-")
+    if not phrase or _CULTURE_LINE.search(phrase):
+        return ""
+    cut = re.search(
+        r"\b(?:so that|while|including|which|because|in order to)\b",
+        phrase,
+        re.IGNORECASE,
+    )
+    if cut and len(phrase[: cut.start()].split()) >= 3:
+        phrase = phrase[: cut.start()].strip(" ,;:-")
+    words = phrase.split()
+    if len(words) > 12:
+        words = words[:12]
+    while len(words) > 3 and words[-1].lower().strip(".,;:!?") in {
+        "the", "a", "an", "of", "to", "for", "and", "or", "with", "about", "on", "in", "when", "who", "that",
+    }:
+        words.pop()
+    phrase = " ".join(words).strip(" ,;:-")
+    phrase = phrase.rstrip(".,;:!?")
+    if not phrase:
+        return ""
+    first, _, rest = phrase.partition(" ")
+    if first.lower() in {"the", "a", "an", "our", "we", "this", "that"}:
+        return ""
+    first = first[:1].lower() + first[1:]
+    phrase = first if not rest else f"{first} {rest}"
+    content = [word for word in re.findall(r"[A-Za-z][A-Za-z0-9'+-]*", phrase) if word.lower() not in _JD_STOP]
+    if len(content) < 2:
+        return ""
+    return phrase
+
+
+def _requirement_phrase(need: str) -> str:
+    first, _, rest = (need or "").partition(" ")
+    word = _gerund(first) if first.lower() in _NEED_VERBS or first.lower().endswith("ing") else first.lower()
+    return word if not rest else f"{word} {rest}"
+
+
+def _responsibility_lines(job_text: str) -> List[str]:
+    """Lines that describe the work. About, culture, location, and perks are left out."""
+    preferred: List[str] = []
+    other: List[str] = []
+    mode = "other"
+    saw_preferred = False
     for raw_line in (job_text or "").splitlines():
-        line = raw_line.strip(" \t-•")
+        line = raw_line.strip()
         if not line:
             continue
         if re.match(r"(?i)(job title|title|role|position|company|location)\s*:", line):
             continue
-        heading = re.sub(r"[^a-z ]", "", line.lower()).strip()
-        if heading in _SECTION_HEADINGS:
+        heading = _need_heading(line.strip(" \t-•"))
+        if heading:
+            if heading in _PREFERRED_NEED_HEADINGS:
+                mode = "preferred"
+                saw_preferred = True
+            elif heading in _SKIP_NEED_HEADINGS:
+                mode = "skip"
             continue
+        if mode == "skip" or _CULTURE_LINE.search(line):
+            continue
+        (preferred if mode == "preferred" else other).append(line)
+    return preferred if saw_preferred else other
+
+
+def extract_job_needs(job_text: str) -> List[str]:
+    """Short verb phrases from the responsibility lines. Long bullets are trimmed, not dropped."""
+    needs = []
+    seen = set()
+    for line in _responsibility_lines(job_text):
         for part in re.split(r"[.;]|(?:\s+-\s+)", line):
-            phrase = " ".join(part.split()).strip(" ,;:-")
-            words = [word for word in re.findall(r"[A-Za-z][A-Za-z0-9'+-]*", phrase) if word.lower() not in _JD_STOP]
-            if len(words) < 2 or len(phrase.split()) > 14:
-                continue
+            phrase = _concise_need(part)
             key = phrase.lower()
-            if key in seen:
+            if not phrase or key in seen:
                 continue
             seen.add(key)
             needs.append(phrase)
-            if len(needs) == 4:
+            if len(needs) == 6:
                 return needs
     return needs
+
+
+def _responsibility_stems(job_text: str) -> set:
+    stems = set()
+    for line in _responsibility_lines(job_text):
+        for word in re.findall(r"[A-Za-z][A-Za-z0-9'+-]{3,}", line):
+            if word.lower() in _JD_STOP:
+                continue
+            stem = _token_stem(word)
+            if len(stem) >= 4:
+                stems.add(stem)
+    return stems
+
+
+def need_for_dimension(job_text: str, dimension: str) -> str:
+    needs = extract_job_needs(job_text)
+    if not needs:
+        return ""
+    return needs[_NEED_SLOT.get(dimension, 0) % len(needs)]
 
 
 def _token_stem(word: str) -> str:
@@ -2039,34 +2198,30 @@ def job_need_issue(text: str, job_text: str = "") -> Optional[str]:
     job = (job_text or "").strip()
     if not job:
         return None
-    needs = extract_job_needs(job)
-    if not needs:
+    stems = _responsibility_stems(job)
+    if not stems:
         return None if _ROLE_NEED_FRAME.search(text or "") else "missing_job_need"
-    question_stems = {_token_stem(word) for word in re.findall(r"[A-Za-z][A-Za-z0-9'+-]{3,}", text or "")}
-    for need in needs:
-        need_stems = {
-            _token_stem(word)
-            for word in re.findall(r"[A-Za-z][A-Za-z0-9'+-]{3,}", need)
-            if word.lower() not in _JD_STOP and len(_token_stem(word)) >= 4
-        }
-        if len(need_stems) >= 2 and len(need_stems & question_stems) >= 2:
-            return None
-        if len(need_stems) == 1 and need_stems <= question_stems:
-            return None
+    question_stems = {
+        _token_stem(word)
+        for word in re.findall(r"[A-Za-z][A-Za-z0-9'+-]{3,}", text or "")
+        if word.lower() not in _JD_STOP and len(_token_stem(word)) >= 4
+    }
+    if stems & question_stems:
+        return None
     return "missing_job_need"
 
 
 def jd_aware_fallback(role_label: str, dimension: str, job_text: str = "") -> str:
-    """A last-resort question that still names a job need, so it is not a bare generic."""
+    """Deterministic fallback used only when a model rewrite is unavailable."""
     role = (role_label or "this role").strip() or "this role"
-    verb = _CATEGORY_VERBS.get(dimension) or "handled the work"
-    needs = extract_job_needs(job_text)
-    if not needs:
+    action = _CATEGORY_VERBS.get(dimension) or "handled the work"
+    need = need_for_dimension(job_text, dimension)
+    if not need:
         if (job_text or "").strip():
-            return f"This role is a {role}; tell me about a time you {verb}?"
+            return f"This role is a {role}. Tell me about a time you {action}?"
         return _generic_question(role, dimension)
-    need = " ".join(needs[0].split()[:8])
-    return f"This role involves {need}; tell me about a time you {verb}?"
+    requirement = _requirement_phrase(need)
+    return f"This role requires {requirement}. Tell me about a time you {action}?"
 
 
 def copied_example_issue(text: str) -> Optional[str]:
@@ -2562,6 +2717,7 @@ def _role_is_non_technical(role: str) -> bool:
 def judge_question_with_model(text: str, dimension: str, role: str, job_text: str = "") -> Optional[bool]:
     """False when the model rejects the question. None when the judge was not consulted."""
     judge_question_with_model.last_reason = ""
+    judge_question_with_model.last_only_jd_link = False
     if ai_stub_enabled() or not GROQ_API_KEY or not (text or "").strip():
         return None
     cue = {
@@ -2610,10 +2766,10 @@ def judge_question_with_model(text: str, dimension: str, role: str, job_text: st
         if "acceptable" not in data:
             return None
         judge_question_with_model.last_reason = str(data.get("reason") or "")
-        ok = bool(data.get("acceptable") and data.get("natural", True) and data.get("category_fit", True))
-        if (job_text or "").strip() and "jd_link" in data and not data.get("jd_link"):
-            ok = False
-        return ok
+        other_ok = bool(data.get("acceptable") and data.get("natural", True) and data.get("category_fit", True))
+        jd_missing = bool((job_text or "").strip() and "jd_link" in data and not data.get("jd_link"))
+        judge_question_with_model.last_only_jd_link = bool(other_ok and jd_missing)
+        return other_ok and not jd_missing
     except Exception as exc:
         logger.error("Question judge failed: %s", exc)
         return None
@@ -2627,6 +2783,68 @@ def _log_question_rejection(dimension: str, text: str, checks: List[str], judge_
         judge_reason or "",
         " ".join((text or "").split()),
     )
+
+
+def _log_repair(dimension: str, text: str, checks: Optional[List[str]]) -> None:
+    logger.info(
+        "Question repair dimension=%s checks=%s text=%s",
+        dimension,
+        ",".join(checks or []) or "none",
+        " ".join((text or "").split()) or "(empty)",
+    )
+
+
+def _usable_fallback_question(text: str, dimension: str, job_text: str) -> bool:
+    cleaned = " ".join((text or "").split())
+    if not cleaned.endswith("?") or cleaned.count("?") != 1 or len(cleaned.split()) > 40:
+        return False
+    if re.search(r"\bthe team operates\b", cleaned, re.IGNORECASE):
+        return False
+    if re.search(r"\bThis role involves\s+[A-Z]", cleaned):
+        return False
+    issues = question_quality_issues(cleaned, "", dimension, "", job_text)
+    return not issues or issues == ["missing_job_need"]
+
+
+def _llm_category_fallback(role: str, dimension: str, job_text: str) -> str:
+    """One grammatical question for this category, built on one real responsibility."""
+    if ai_stub_enabled() or not GROQ_API_KEY or not (job_text or "").strip():
+        return ""
+    need = need_for_dimension(job_text, dimension)
+    if not need:
+        return ""
+    action = _CATEGORY_VERBS.get(dimension) or "handled the work"
+    try:
+        raw = complete_chat(
+            [
+                {
+                    "role": "system",
+                    "content": "You write one grammatical interview question. Return only the question.",
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"Role: {role}. Category: {dimension}.\n"
+                        "Write one question a person would ask aloud. "
+                        "Base it on this responsibility, rewritten in your own words. "
+                        "Do not paste the responsibility as a raw sentence, and do not mention team location or culture.\n"
+                        f"Responsibility: {need}\n"
+                        f"The question should ask about a time they {action}.\n"
+                        "One question mark. At most 30 words."
+                    ),
+                },
+            ],
+            max_completion_tokens=200,
+            temperature=0.2,
+        )
+    except Exception as exc:
+        logger.error("Question fallback rewrite failed: %s", exc)
+        return ""
+    text = " ".join(_question_from_model_text(raw).split())
+    _log_repair(dimension, text, ["fallback"])
+    if not _usable_fallback_question(text, dimension, job_text):
+        return ""
+    return text
 
 
 def _llm_repair(
@@ -2663,9 +2881,12 @@ def _llm_repair(
             max_completion_tokens=200,
             temperature=0.2,
         )
-        return _question_from_model_text(raw)
+        repaired = " ".join(_question_from_model_text(raw).split())
+        _log_repair(dimension, repaired, failed_checks)
+        return repaired
     except Exception as exc:
         logger.error("Question repair failed: %s", exc)
+        _log_repair(dimension, "", failed_checks)
         return ""
 
 
@@ -2743,35 +2964,52 @@ def shape_question_text(
                     failed_checks=issues_for(current),
                 )
 
-            if not is_acceptable_question(unique, context, dimension, spoken_name, sources):
-                _log_question_rejection(dimension, unique, issues_for(unique))
-            repaired = coerce_acceptable_question(
-                unique,
-                repair,
-                fallback,
-                context,
-                attempts=1,
-                dimension=dimension,
-                candidate_name=candidate_name_from_resume(resume),
-                job_text=sources,
-            )
-            if repaired != unique and repaired == fallback:
-                reason = "quality"
-            result = repaired
+            issues = issues_for(unique)
+            if issues == ["missing_job_need"]:
+                _log_question_rejection(dimension, unique, issues)
+                rewritten = repair(unique)
+                rewritten_issues = issues_for(rewritten) if rewritten else ["repair_failed"]
+                if rewritten and is_short_question(rewritten) and not rewritten_issues:
+                    result = rewritten
+                elif rewritten and is_short_question(rewritten) and rewritten_issues == ["missing_job_need"]:
+                    result = rewritten
+                else:
+                    result = unique
+            else:
+                if issues:
+                    _log_question_rejection(dimension, unique, issues)
+                repaired = coerce_acceptable_question(
+                    unique,
+                    repair,
+                    fallback,
+                    context,
+                    attempts=1,
+                    dimension=dimension,
+                    candidate_name=candidate_name_from_resume(resume),
+                    job_text=sources,
+                )
+                if repaired != unique and repaired == fallback:
+                    reason = "quality"
+                result = repaired
     if _role_is_non_technical(role) and is_coding_question(result):
         reason = "coding_for_non_tech"
         safe = fallback if not is_coding_question(fallback) else fallback_question(role, dimension, main_index, "", priors)["question_text"]
         result = safe
     if not is_acceptable_question(result, context, dimension, spoken_name, sources):
-        _log_question_rejection(dimension, result, issues_for(result))
-        result = fallback
-        reason = reason or "quality"
+        remaining = issues_for(result)
+        if remaining != ["missing_job_need"]:
+            _log_question_rejection(dimension, result, remaining)
+            result = fallback
+            reason = reason or "quality"
+    kept_for_jd_link = issues_for(result) == ["missing_job_need"]
     if (
         use_model
+        and not kept_for_jd_link
         and reason not in {"coding_for_non_tech", "no_model_text", "length_or_overlap", "quality"}
         and judge_question_with_model(result, dimension, role, sources) is False
     ):
         judge_reason = getattr(judge_question_with_model, "last_reason", "")
+        only_jd_link = bool(getattr(judge_question_with_model, "last_only_jd_link", False))
         _log_question_rejection(dimension, result, ["judge"], judge_reason)
         rewritten = _llm_repair(
             result,
@@ -2780,14 +3018,20 @@ def shape_question_text(
             technical_rule=technical_rule,
             resume=resume,
             job_text=sources,
-            failed_checks=["judge"],
+            failed_checks=["missing_job_need"] if only_jd_link else ["judge"],
         )
         if rewritten and is_acceptable_question(rewritten, context, dimension, spoken_name, sources) and is_short_question(rewritten):
             result = rewritten
             reason = None
+        elif only_jd_link:
+            reason = None
         else:
             result = fallback
             reason = "judge"
+    if use_model and (sources or "").strip() and result == fallback:
+        upgraded = _llm_category_fallback(role, dimension, sources)
+        if upgraded:
+            result = upgraded
     if result == fallback or reason in {"coding_for_non_tech", "quality", "judge"}:
         if reason is None:
             reason = "replaced_with_fallback"
