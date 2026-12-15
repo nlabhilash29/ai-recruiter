@@ -4,7 +4,7 @@ const STEPS = [
   {
     who: "Recruiter",
     title: "Create an interview",
-    body: "Paste the JD and resume. AI writes 5 questions tailored to the role and resume.",
+    body: "Paste the JD and resume. AI writes 4 questions tailored to the role and resume.",
   },
   {
     who: "Candidate",

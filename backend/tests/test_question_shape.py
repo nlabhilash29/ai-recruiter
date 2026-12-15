@@ -130,7 +130,7 @@ class QuestionShapeTests(unittest.TestCase):
         )
         questions = get_default_questions("Product Manager", resume)
         texts = [item["question_text"] for item in questions]
-        self.assertEqual(len(texts), 5)
+        self.assertEqual(len(texts), 4)
         for item in texts:
             self.assertTrue(is_short_question(item), item)
         for index, left in enumerate(texts):

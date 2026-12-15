@@ -89,7 +89,7 @@ class QuestionQualityTests(unittest.TestCase):
 
     def test_messy_resume_falls_back_to_clean_questions(self):
         questions = get_default_questions("Product Manager", MESSY_RESUME)
-        self.assertEqual(len(questions), 5)
+        self.assertEqual(len(questions), 4)
         texts = [item["question_text"] for item in questions]
         for text in texts:
             self.assertTrue(is_acceptable_question(text, MESSY_RESUME), text)
@@ -208,10 +208,10 @@ class QuestionQualityTests(unittest.TestCase):
         import asyncio
 
         questions = asyncio.run(generate_interview_questions(PM_JD, PM_RESUME))
-        self.assertEqual(len(questions), 5)
+        self.assertEqual(len(questions), 4)
         self.assertEqual(
             [item["dimension"] for item in questions],
-            ["problem_solving", "communication", "role_knowledge", "ownership", "collaboration"],
+            ["problem_solving", "communication", "ownership", "collaboration"],
         )
         for item in questions:
             issues = question_quality_issues(
