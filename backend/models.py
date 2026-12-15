@@ -151,6 +151,7 @@ class CandidateResponse(Base):
     ai_feedback = Column(Text, nullable=True)
     improvement_suggestions = Column(Text, nullable=True)
     evidence = Column(Text, nullable=True)
+    score_reason = Column(Text, nullable=True)
     dimension_scores = Column(JSON, nullable=True)
 
     # How this score was built. Null on interviews scored before tracing shipped.

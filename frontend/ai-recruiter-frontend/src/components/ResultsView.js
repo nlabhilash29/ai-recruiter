@@ -51,6 +51,18 @@ function ScoreChip({ label, value }) {
   );
 }
 
+function reasonFromScores(dimensions, dimensionScores) {
+  const parts = [];
+  for (const dimension of dimensions) {
+    const text = formatScore(dimensionScores[dimension.id]);
+    if (text === null) continue;
+    const anchor = anchorText(dimension.anchors, dimensionScores[dimension.id]);
+    parts.push(anchor ? `${dimension.label} is ${text}/10: ${anchor}` : `${dimension.label} is ${text}/10.`);
+    if (parts.length === 2) break;
+  }
+  return parts.join(" ");
+}
+
 function anchorText(anchors, score) {
   if (!anchors || score == null) return "";
   const value = Number(score);
@@ -171,11 +183,10 @@ export default function ResultsView({ report, explain = false }) {
             const assessed = questionScore !== null || scoredDimensions.length > 0;
             const reasonCode = response.not_assessed_reason;
             const confidenceReason = (response.confidence?.reasons || [])[0];
+            const storedReason = String(response.score_reason || "").trim();
             const reason = !assessed
-              ? NOT_ASSESSED_COPY[reasonCode] || confidenceReason || "This answer was not assessed."
-              : [evidence ? `Evidence: “${evidence}”` : "", nearest ? `Nearest anchor: ${nearest}` : ""]
-                  .filter(Boolean)
-                  .join(" ");
+              ? NOT_ASSESSED_COPY[reasonCode] || storedReason || confidenceReason || "This answer was not assessed."
+              : storedReason || reasonFromScores(dimensions, dimensionScores);
             return (
               <div className="answer-block" key={responseIndex}>
                 <h4>Transcript</h4>
@@ -201,7 +212,8 @@ export default function ResultsView({ report, explain = false }) {
                         ))}
                       </div>
                     ) : null}
-                    {reason ? <p>{reason}</p> : null}
+                    {reason ? <p className="score-reason-text">{reason}</p> : null}
+                    {assessed && evidence ? <p className="muted">Evidence: “{evidence}”</p> : null}
                   </section>
                 ) : (
                   <>

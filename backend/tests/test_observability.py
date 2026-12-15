@@ -253,6 +253,7 @@ class SchemaTests(unittest.TestCase):
         for name in ("trace_id", "prompt_version", "model", "latency_ms", "cost_usd", "fallback_used"):
             self.assertIn(name, response_columns)
             self.assertIn(name, session_columns)
+        self.assertIn("score_reason", response_columns)
 
 
 if __name__ == "__main__":

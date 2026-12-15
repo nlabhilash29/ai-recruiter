@@ -168,7 +168,7 @@ The JSON from that check includes `http_status`, `errors`, and `trace_url`. A sp
 
 Cost is estimated from token counts. The built-in table prices `openai/gpt-oss-120b` at $0.15 per million input tokens and $0.60 per million output tokens. Replace those rates with `MODEL_PRICES_JSON` when the invoice differs.
 
-On the recruiter report, each question shows the transcript (the first 50 words, with View more), the feedback, then **Score and reason**. The score is the question's number out of 10, or **Not assessed**, with the dimension scores and the reason underneath. The reason is the stored evidence and the nearest rubric anchor, or why the answer was not assessed (for example, the answer is too thin). Helpful / Not helpful, a score override, and a note still save on the answer. Model, latency, cost, prompt version, fallback chips, and the Langfuse link are not on this page.
+On the recruiter report, each question shows the transcript (the first 50 words, with View more), the feedback, then **Score and reason**. The score is the question's number out of 10, or **Not assessed**, with the dimension scores and the reason underneath. The reason is the model's short explanation of the score (`score_reason`). For an older answer that has no stored reason, it is built from the dimension scores and rubric anchors. An answer that was not assessed uses that cause, for example that the answer is too thin. An evidence quote, when one was saved, sits underneath as a smaller line. Helpful / Not helpful, a score override, and a note still save on the answer. Model, latency, cost, prompt version, fallback chips, and the Langfuse link are not on this page.
 
 ## Reviewing an interview in Langfuse
 
@@ -176,7 +176,7 @@ The recruiter report does not link to Langfuse. Use the Langfuse project for tha
 
 1. Set `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, and `LANGFUSE_HOST` on the API. `GET /health` reports `observability.langfuse: true`.
 2. Open the project and filter **Sessions** to the interview id (the same id as the candidate link). Every span on that interview uses that session id.
-3. Filter **Users** by the candidate name, or **Tags** by role family (`sales`, `product_manager`, …), prompt version (`rubric-v1.3`), `not_assessed`, `injection`, `fallback:<reason>`, or `question:<index>`.
+3. Filter **Users** by the candidate name, or **Tags** by role family (`sales`, `product_manager`, …), prompt version (`rubric-v1.4`), `not_assessed`, `injection`, `fallback:<reason>`, or `question:<index>`.
 4. Recruiter thumbs, the score override, and the note are scores on that trace: `recruiter.vote`, `recruiter.reason`, and `recruiter.score_override`.
 
 Confirm the connection without opening the report UI:

@@ -23,8 +23,10 @@ from file_processing import (
     short_role_title,
 )
 from question_generation import (
+    NOT_ASSESSED_REASONS,
     PROMPT_VERSION,
     analyze_response,
+    derive_score_reason,
     generate_interview_questions,
     generate_next_main_question,
     not_assessed_reason,
@@ -357,7 +359,20 @@ def build_report(interview: InterviewSession, include_documents: bool = True) ->
                 no_speech=(response.response_text or "").lower().startswith("the candidate did not speak"),
                 job_text=interview.job_description.content if interview.job_description else "",
             )
+            stored_reason = (getattr(response, "score_reason", None) or "").strip()
+            if reason_code:
+                display_reason = NOT_ASSESSED_REASONS.get(reason_code) or stored_reason
+            elif stored_reason:
+                display_reason = stored_reason
+            else:
+                reason_dims = []
+                if isinstance(interview.rubric, dict):
+                    reason_dims = interview.rubric.get("dimensions") or []
+                if not reason_dims:
+                    reason_dims = rubric_for(interview.role_family or "general")["dimensions"]
+                display_reason = derive_score_reason(response.dimension_scores, reason_dims)
             responses[-1]["evidence"] = response.evidence or ""
+            responses[-1]["score_reason"] = display_reason
             responses[-1]["dimension_scores"] = response.dimension_scores or {}
             responses[-1]["not_assessed_reason"] = reason_code
         if responses:
@@ -1416,6 +1431,7 @@ def _store_answer(response: CandidateResponse, analysis: dict, interview: Interv
     response.ai_feedback = analysis.get("feedback") or ""
     response.improvement_suggestions = analysis.get("improvement_areas") or ""
     response.evidence = analysis.get("evidence") or ""
+    response.score_reason = analysis.get("score_reason") or ""
     response.dimension_scores = analysis.get("dimension_scores") or {}
     obs = analysis.get("observability") if isinstance(analysis.get("observability"), dict) else {}
     response.trace_id = interview.trace_id or observability.trace_id_for(interview.id)

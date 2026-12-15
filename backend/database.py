@@ -35,6 +35,7 @@ _ADDED_COLUMNS = {
     },
     "candidate_responses": {
         "evidence": "TEXT",
+        "score_reason": "TEXT",
         "dimension_scores": "TEXT",
         "trace_id": "VARCHAR(64)",
         "prompt_version": "VARCHAR(64)",

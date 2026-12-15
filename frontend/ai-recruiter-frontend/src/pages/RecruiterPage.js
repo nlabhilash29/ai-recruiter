@@ -220,6 +220,7 @@ export default function RecruiterPage() {
           <button type="button" className="btn btn-primary desk-cta" onClick={() => setDesk("create")}>
             Create new interview
           </button>
+          <p className="desk-or">or</p>
           <button type="button" className="btn btn-secondary desk-cta" onClick={() => setDesk("reports")}>
             View candidate reports
           </button>

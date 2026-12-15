@@ -8,9 +8,12 @@ os.environ["OPENAI_API_KEY"] = ""
 os.environ["ELEVENLABS_API_KEY"] = ""
 
 from question_generation import (
+    ANALYSIS_RESPONSE_FORMAT,
     INJECTION_SCORE_CAP,
+    PROMPT_VERSION,
     SCORING_RULES,
     analyze_response,
+    derive_score_reason,
     cap_injection_scores,
     cap_unmeasured_scores,
     coerce_short_question,
@@ -277,6 +280,31 @@ class QuestionShapeTests(unittest.TestCase):
         self.assertNotIn("browser candidate", text.lower())
         self.assertIn("checkout rewrite", text.lower())
         self.assertTrue(is_short_question(text), text)
+
+    def test_score_reason_explains_the_score_and_is_not_the_quote(self):
+        schema = ANALYSIS_RESPONSE_FORMAT["json_schema"]["schema"]
+        self.assertIn("score_reason", schema["required"])
+        self.assertEqual(PROMPT_VERSION, "rubric-v1.4")
+        thin = asyncio.run(analyze_response("What did you decide?", "Yes.", role_family="product_manager"))
+        self.assertTrue(thin["not_assessed"])
+        self.assertEqual(thin["score_reason"], "The answer is too thin to assess.")
+        self.assertTrue(all(value is None for value in thin["dimension_scores"].values()))
+        scored = asyncio.run(
+            analyze_response(
+                "What did you decide?",
+                "I led the checkout rewrite and we cut churn from 18% to 12% in one quarter.",
+                role_family="product_manager",
+            )
+        )
+        self.assertFalse(scored["not_assessed"])
+        self.assertTrue(scored["score_reason"])
+        self.assertNotEqual(scored["score_reason"].strip("\"“”"), (scored.get("evidence") or "").strip("\"“”"))
+        derived = derive_score_reason(
+            {"ownership": 8, "communication": None, "problem_solving": None, "role_knowledge": None, "collaboration": None},
+            [{"id": "ownership", "label": "Ownership", "anchors": {8: "They owned the decision and named a result."}}],
+        )
+        self.assertIn("Ownership is 8.0/10", derived)
+        self.assertNotIn("I led", derived)
 
     def test_scoring_rules_keep_strong_and_ordinary_answers_apart(self):
         rules = SCORING_RULES.lower()
