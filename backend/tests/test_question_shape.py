@@ -115,7 +115,8 @@ class QuestionShapeTests(unittest.TestCase):
         )
         text = question["question_text"].lower()
         self.assertIn("product manager", text)
-        self.assertIn("checkout", text)
+        self.assertNotIn("checkout", text)
+        self.assertNotRegex(question["question_text"], r"\bin the .+ as a ")
         self.assertTrue(is_short_question(question["question_text"]))
 
         resume = "\n".join(
@@ -147,8 +148,8 @@ class QuestionShapeTests(unittest.TestCase):
             technical_rule="",
             use_model=False,
         )
-        self.assertIn("checkout", text.lower())
         self.assertIn("product manager", text.lower())
+        self.assertNotIn("checkout", text.lower())
         self.assertTrue(is_short_question(text))
 
     def test_prompt_injection_and_buzzwords_are_not_scored(self):
@@ -278,13 +279,14 @@ class QuestionShapeTests(unittest.TestCase):
         text = question["question_text"]
         self.assertNotIn(" in led ", f" {text.lower()} ")
         self.assertNotIn("browser candidate", text.lower())
-        self.assertIn("checkout rewrite", text.lower())
+        self.assertNotIn("checkout", text.lower())
+        self.assertIn("problem", text.lower())
         self.assertTrue(is_short_question(text), text)
 
     def test_score_reason_explains_the_score_and_is_not_the_quote(self):
         schema = ANALYSIS_RESPONSE_FORMAT["json_schema"]["schema"]
         self.assertIn("score_reason", schema["required"])
-        self.assertEqual(PROMPT_VERSION, "rubric-v1.5")
+        self.assertEqual(PROMPT_VERSION, "rubric-v1.6")
         thin = asyncio.run(analyze_response("What did you decide?", "Yes.", role_family="product_manager"))
         self.assertTrue(thin["not_assessed"])
         self.assertEqual(thin["score_reason"], "The answer is too thin to assess.")

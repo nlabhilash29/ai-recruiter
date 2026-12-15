@@ -108,7 +108,8 @@ class RubricTests(unittest.TestCase):
         )
         text = question["question_text"].lower()
         self.assertIn("product manager", text)
-        self.assertIn("checkout", text)
+        self.assertNotIn("checkout", text)
+        self.assertNotIn(" in the ", text)
         for word in ("algorithm", "coding", "tech stack", "technically challenging"):
             self.assertNotIn(word, text)
 
