@@ -17,7 +17,7 @@ The Render service is on the free plan and sleeps when idle. The first request c
 - **React** (Create React App) for the interface, deployed on Vercel.
 - **FastAPI** and **SQLAlchemy** for the API, deployed on Render (Python 3.11).
 - **Groq `openai/gpt-oss-120b`** for interview questions, job-description drafts, and scoring.
-- **OpenAI Whisper** for speech to text.
+- **OpenAI Whisper** for speech to text. If OpenAI rejects the key, the API transcribes with Groq `whisper-large-v3-turbo` instead, using `GROQ_API_KEY`.
 - **ElevenLabs** for speaking the questions.
 - **SQLite** locally, **Postgres** when `DATABASE_URL` is set.
 
@@ -123,7 +123,7 @@ Names only. Put real values in `backend/.env` and in the host's dashboard, not i
 
 | Variable | Purpose |
 | --- | --- |
-| `OPENAI_API_KEY` | Whisper transcription |
+| `OPENAI_API_KEY` | Whisper transcription. A rejected key falls back to Groq when `GROQ_API_KEY` is set |
 | `GROQ_API_KEY` | Questions and scoring |
 | `GROQ_MODEL` | Groq model id. Default is `openai/gpt-oss-120b` |
 | `GROQ_REASONING_EFFORT` | Reasoning budget. Default is `low` |

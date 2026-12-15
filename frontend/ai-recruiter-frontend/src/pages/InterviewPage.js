@@ -3,7 +3,7 @@ import { Link, useParams } from "react-router-dom";
 import axios from "axios";
 import { API_URL, friendlyError } from "../api";
 import ColdStart from "../components/ColdStart";
-import { createTurnController } from "../interviewTurn";
+import { createTurnController, recoverFromUploadError } from "../interviewTurn";
 import { liveAudioTracks } from "../recordingStream";
 import { calibrateThreshold, createVadController, levelPercent, MAX_ANSWER_MS } from "../vad";
 
@@ -220,34 +220,41 @@ export default function InterviewPage() {
     move("speaking");
     return new Promise((resolve) => {
       let settled = false;
-      let started = false;
+      let timer = 0;
       const finish = (ok) => {
         if (settled || generation !== playGenerationRef.current) return;
         settled = true;
+        window.clearTimeout(timer);
         audio.onended = null;
         audio.onerror = null;
         resolve(ok);
       };
+      // A question that never reaches `ended` used to leave the interview on "speaking".
+      timer = window.setTimeout(() => finish(false), 45000);
       audio.pause();
       audio.onended = () => {
-        if (started) finish(true);
+        if (audio.currentTime > 0) finish(true);
       };
       audio.onerror = () => finish(false);
       audio.src = url;
       const pending = audio.play();
       if (pending && pending.then) {
         pending.then(() => {
-          started = true;
-          if (audio.ended) finish(true);
+          // Ignore a stale `ended` left over from the previous clip (currentTime still 0).
+          if (audio.ended && audio.currentTime > 0) finish(true);
         });
         pending.catch(() => {
           setPlaybackBlocked(true);
           finish(false);
         });
-      } else {
-        started = true;
       }
     });
+  }
+
+  function holdForPlayback(message) {
+    setPlaybackBlocked(true);
+    setError(message);
+    move("speaking");
   }
 
   async function speakCurrent() {
@@ -320,8 +327,11 @@ export default function InterviewPage() {
       move("goodbye");
       return;
     }
-    if (played && turnRef.current.playbackEnded() === "listen") startListening();
-    else if (!played) move("listening");
+    if (!played) {
+      holdForPlayback("The next question didn't play. Play it to continue.");
+      return;
+    }
+    if (turnRef.current.playbackEnded() === "listen") startListening();
   }
 
   function failMicrophone(message) {
@@ -402,23 +412,28 @@ export default function InterviewPage() {
       if (action === "replay") {
         const played = await speakCurrent();
         if (played && turnRef.current.playbackEnded() === "listen") startListening();
+        else if (!played) holdForPlayback("The question audio didn't play. Play it to continue.");
         return;
       }
       const silent = action === "upload-silent" || !blob || blob.size < 400;
       await uploadAnswer(silent ? null : blob, silent);
     } catch (requestError) {
       const message = friendlyError(requestError, "Your answer could not be submitted. Please try again.");
-      if (/already completed/i.test(message)) {
+      if (recoverFromUploadError(message) === "goodbye") {
         move("goodbye");
         return;
       }
+      // Leave the error on screen. Restarting the microphone here used to clear it
+      // and sit on question 1 as if the answer had never been sent.
       setError(message);
-      if (turnRef.current.mode === "uploading") {
-        turnRef.current.uploaded({ nextKey: session?.current_question?.id || "retry", completed: false });
-      }
-      move("listening");
-      if (turnRef.current.playbackEnded() === "listen" || turnRef.current.mode === "listening") startListening();
+      turnRef.current?.uploadFailed();
+      move("answer-error");
     }
+  }
+
+  function retryAnswer() {
+    setError("");
+    startListening();
   }
 
   async function beginInterview() {
@@ -437,6 +452,7 @@ export default function InterviewPage() {
     try {
       const played = await speakCurrent();
       if (played && turnRef.current.playbackEnded() === "listen") startListening();
+      else if (!played) holdForPlayback("The question audio didn't play. Play it to continue.");
     } catch (requestError) {
       setError(friendlyError(requestError, "The question audio could not be played."));
       move("mic-error");
@@ -448,6 +464,7 @@ export default function InterviewPage() {
       turnRef.current?.startPlayback(session?.current_question?.id || "question");
       const played = await speakCurrent();
       if (played && turnRef.current.playbackEnded() === "listen") startListening();
+      else if (!played) holdForPlayback("The question audio didn't play. Play it to continue.");
     } catch (requestError) {
       setError(friendlyError(requestError, "The question audio could not be played."));
     }
@@ -455,7 +472,11 @@ export default function InterviewPage() {
 
   const question = session?.current_question;
   const inConversation =
-    phase === "speaking" || phase === "listening" || phase === "thinking" || phase === "mic-error";
+    phase === "speaking" ||
+    phase === "listening" ||
+    phase === "thinking" ||
+    phase === "mic-error" ||
+    phase === "answer-error";
   const statusText =
     phase === "speaking"
       ? "Interviewer is speaking…"
@@ -546,6 +567,11 @@ export default function InterviewPage() {
                 Hear the question
               </button>
             </p>
+          ) : null}
+          {phase === "answer-error" ? (
+            <button type="button" className="btn btn-primary" onClick={retryAnswer}>
+              Try again
+            </button>
           ) : null}
           {phase === "mic-error" ? (
             <button type="button" className="btn btn-primary" onClick={() => move("device-check")}>

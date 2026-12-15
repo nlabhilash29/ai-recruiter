@@ -4,11 +4,13 @@ The first recording is the answer to question 1. The candidate page shows that
 question before recording, so it is scored rather than stored as an introduction.
 """
 
+import asyncio
 import io
 import os
 import sys
 import unittest
 import wave
+from unittest import mock
 
 os.environ["AI_STUB"] = "1"
 os.environ["RECRUITER_PASSCODE"] = "smoke-pass"
@@ -209,6 +211,54 @@ def practice_documents(**overrides):
     return data
 
 
+class TranscriptionFallbackTests(unittest.TestCase):
+    def test_openai_401_uses_groq_and_returns_the_transcript(self):
+        os.environ["AI_STUB"] = "0"
+        calls = []
+
+        class Response:
+            def __init__(self, status_code, text):
+                self.status_code = status_code
+                self.text = text
+
+        def post(url, **kwargs):
+            calls.append((url, (kwargs.get("data") or {}).get("model")))
+            if "api.openai.com" in url:
+                return Response(401, '{"error":{"message":"invalid api key"}}')
+            return Response(200, "I led the checkout rewrite and raised completion by 8 percent.")
+
+        try:
+            with mock.patch.object(main, "OPENAI_API_KEY", "sk-rejected"), \
+                    mock.patch.object(main, "GROQ_API_KEY", "gsk-ok"), \
+                    mock.patch("main.requests.post", side_effect=post):
+                text = asyncio.run(main._transcribe_audio_bytes(wav_bytes(), "answer.wav", "audio/wav"))
+        finally:
+            os.environ["AI_STUB"] = "1"
+
+        self.assertIn("checkout", text)
+        self.assertIn(("https://api.openai.com/v1/audio/transcriptions", "whisper-1"), calls)
+        self.assertIn(("https://api.groq.com/openai/v1/audio/transcriptions", "whisper-large-v3-turbo"), calls)
+
+    def test_openai_401_without_groq_names_the_rejected_key(self):
+        os.environ["AI_STUB"] = "0"
+
+        class Response:
+            status_code = 401
+            text = '{"error":{"message":"invalid api key"}}'
+
+        try:
+            with mock.patch.object(main, "OPENAI_API_KEY", "sk-rejected"), \
+                    mock.patch.object(main, "GROQ_API_KEY", ""), \
+                    mock.patch("main.requests.post", return_value=Response()):
+                with self.assertRaises(Exception) as caught:
+                    asyncio.run(main._transcribe_audio_bytes(wav_bytes(), "answer.wav", "audio/wav"))
+        finally:
+            os.environ["AI_STUB"] = "1"
+
+        self.assertEqual(caught.exception.status_code, 502)
+        self.assertIn("rejected the API key", caught.exception.detail)
+
+
 class InterviewLoopTests(unittest.TestCase):
     def test_mock_interview_scores_each_answer_without_provider_keys(self):
         created = client.post("/mock-interview", data=practice_documents())
@@ -272,11 +322,39 @@ class InterviewLoopTests(unittest.TestCase):
         session = client.get(f"/interview/{interview_id}/session")
         self.assertEqual(session.json()["current_question"]["main_index"], 2)
         self.assertEqual(session.json()["current_question"]["progress_label"], "Question 2 of 5")
+        self.assertIn("no-store", session.headers.get("cache-control", ""))
         report = client.get(f"/interview/{interview_id}/results")
         response = report.json()["questions"][0]["responses"][0]
         self.assertIn("not scored", response["ai_feedback"].lower())
         self.assertTrue(response["improvement_suggestions"].strip())
         self.assertIsNone(response["score"])
+
+    def test_recorded_answer_advances_from_question_one_to_question_two(self):
+        created = client.post("/mock-interview", data=practice_documents())
+        self.assertEqual(created.status_code, 200, created.text)
+        interview_id = created.json()["interview_id"]
+        first_id = created.json()["questions"][0]["id"]
+        opened = client.get(f"/interview/{interview_id}/session")
+        self.assertEqual(opened.json()["current_question"]["id"], first_id)
+        self.assertEqual(opened.json()["current_question"]["main_index"], 1)
+
+        answer = client.post(
+            "/talk-video",
+            data={"interview_id": interview_id},
+            files={"file": ("answer.wav", wav_bytes(), "audio/wav")},
+        )
+        self.assertEqual(answer.status_code, 200, answer.text)
+        self.assertEqual(answer.headers["x-interview-status"], "in_progress")
+        self.assertEqual(answer.headers["x-answered-questions"], "1")
+
+        session = client.get(f"/interview/{interview_id}/session")
+        self.assertEqual(session.status_code, 200, session.text)
+        current = session.json()["current_question"]
+        self.assertEqual(current["main_index"], 2)
+        self.assertEqual(current["progress_label"], "Question 2 of 5")
+        self.assertNotEqual(current["id"], first_id)
+        self.assertNotEqual(current["question_text"], created.json()["questions"][0]["question_text"])
+        self.assertIn("no-store", session.headers.get("cache-control", ""))
 
     def test_practice_ignores_preset_and_uses_optional_text(self):
         created = client.post(
