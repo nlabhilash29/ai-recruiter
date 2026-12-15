@@ -15,13 +15,16 @@ os.environ.setdefault("AI_STUB", "1")
 os.environ.setdefault("GROQ_API_KEY", "")
 
 from question_generation import (
+    _lowercased_proper_noun as _lowercased_name,
     coerce_acceptable_question,
+    copied_example_issue,
     extract_entities,
     fallback_question,
     generate_interview_questions,
     generate_next_main_question,
     get_default_questions,
     is_acceptable_question,
+    jd_aware_fallback,
     question_quality_issues,
 )
 
@@ -64,6 +67,12 @@ class QuestionQualityTests(unittest.TestCase):
         ]
         for text in accepted:
             self.assertTrue(is_acceptable_question(text), text)
+
+    def test_sentence_start_capitals_are_not_proper_nouns(self):
+        source = "Explain the rollout to stakeholders.\nConversational sourcing co-pilot\nBuilt the score at Freshworks."
+        question = "How did you explain the conversational sourcing co-pilot to stakeholders at Freshworks?"
+        self.assertEqual(_lowercased_name(question, source), "")
+        self.assertEqual(_lowercased_name("How did you explain it at freshworks?", source), "Freshworks")
 
     def test_lowercased_company_from_the_source_is_rejected(self):
         source = "Product Manager at Freshworks. Leading the notifications platform."
@@ -291,7 +300,7 @@ class QuestionQualityTests(unittest.TestCase):
                 "communication",
             ),
             (
-                "What did you personally decide at Freshworks to drive adoption of a new AI capability?",
+                "What did you personally decide at Freshworks to drive adoption when security was not ready?",
                 "ownership",
             ),
             (
@@ -315,6 +324,8 @@ class QuestionQualityTests(unittest.TestCase):
         generic = "What unclear problem did you choose to solve as a Product Manager?"
         self.assertIn("missing_job_need", question_quality_issues(generic, PM_RESUME, "problem_solving", "Abhilash N L", PM_JD))
         self.assertEqual(question_quality_issues(generic, PM_RESUME, "problem_solving", "Abhilash N L", ""), [])
+        one_word = "What unclear problem did you solve when trust came up as a Product Manager?"
+        self.assertIn("missing_job_need", question_quality_issues(one_word, PM_RESUME, "problem_solving", "Abhilash N L", PM_JD))
 
     def test_fallback_rate_drops_for_specific_questions(self):
         """Offline comparison of the old slot rule versus the current gate. No model calls."""
@@ -374,6 +385,155 @@ class QuestionQualityTests(unittest.TestCase):
             if not bad and old_rejected(text, dimension) and is_acceptable_question(text, resume, dimension, name)
         ]
         self.assertEqual(len(flipped), 2)
+
+    def test_a_copied_pattern_is_rejected(self):
+        from question_generation import _FEW_SHOT_BY_DIMENSION
+
+        copied = _FEW_SHOT_BY_DIMENSION["communication"]
+        self.assertEqual(copied_example_issue(copied), "copied_example")
+        self.assertIn(
+            "copied_example",
+            question_quality_issues(copied, PM_RESUME, "communication", "Abhilash N L", PM_JD),
+        )
+
+    def test_jd_aware_fallback_names_a_job_need(self):
+        text = jd_aware_fallback("Product Manager", "problem_solving", PM_JD)
+        self.assertIn("Launch AI agents", text)
+        self.assertIn("solved a hard problem", text)
+        self.assertEqual(
+            question_quality_issues(text, PM_RESUME, "problem_solving", "Abhilash N L", PM_JD),
+            [],
+        )
+
+    def test_judge_rejection_is_repaired_with_the_job_before_fallback(self):
+        first = (
+            "What was the toughest security problem you solved while building the trust layer at Freshworks?"
+        )
+        repaired = (
+            "What was the hardest security problem you solved for the enterprise IT launch at Freshworks?"
+        )
+        prompts = []
+
+        def complete(messages, **_kwargs):
+            blob = str(messages)
+            prompts.append(blob)
+            if "You judge one interview question" in blob:
+                return json.dumps(
+                    {
+                        "acceptable": False,
+                        "natural": True,
+                        "category_fit": True,
+                        "jd_link": True,
+                        "reason": "must ask how they framed an unclear problem",
+                    }
+                )
+            if "Rewrite this question" in blob or "rewrite one interview question" in blob.lower():
+                return repaired
+            return json.dumps(
+                {
+                    "questions": [
+                        {
+                            "question_text": first,
+                            "question_type": "problem_solving",
+                            "assesses": "problem_solving",
+                            "key_points": "the problem and the approach",
+                        }
+                    ]
+                }
+            )
+
+        previous = os.environ.get("AI_STUB")
+        os.environ["AI_STUB"] = "0"
+        try:
+            with patch("question_generation.GROQ_API_KEY", "test-key"), patch(
+                "question_generation.complete_chat", side_effect=complete
+            ):
+                import asyncio
+
+                question = asyncio.run(
+                    generate_next_main_question(PM_JD, PM_RESUME, [], 1, "product_manager", [])
+                )
+        finally:
+            if previous is None:
+                os.environ.pop("AI_STUB", None)
+            else:
+                os.environ["AI_STUB"] = previous
+        self.assertEqual(question["question_text"], repaired)
+        self.assertFalse(question["fallback"])
+        repair_prompts = [item for item in prompts if "Rewrite this question" in item]
+        self.assertTrue(repair_prompts)
+        self.assertIn("Launch AI agents", repair_prompts[-1])
+        self.assertIn("judge", repair_prompts[-1])
+
+    def test_mock_generation_fallback_rate_on_the_production_case(self):
+        """No Groq key in this environment. Replay the four production failures with a mock model."""
+        from question_generation import _FEW_SHOT_BY_DIMENSION, _generic_question, shape_question_text
+
+        repairs = {
+            "problem_solving": "What was the hardest security problem you solved for the enterprise IT launch at Freshworks?",
+            "communication": "How did you explain AI assessments to stakeholders at HackerRank who were unfamiliar with them?",
+        }
+        incoming = {
+            "problem_solving": "What was the toughest security problem you solved while building the trust layer at Freshworks?",
+            "communication": _FEW_SHOT_BY_DIMENSION["communication"].split(". ")[-1],
+            "ownership": "What did you personally decide about the conversational sourcing co-pilot to drive adoption when security was not ready?",
+            "collaboration": "Where did you disagree with engineering about security and trust at Freshworks?",
+        }
+
+        def complete(messages, **_kwargs):
+            blob = str(messages)
+            if "You judge one interview question" in blob:
+                rejected = "toughest security" in blob
+                return json.dumps(
+                    {
+                        "acceptable": not rejected,
+                        "natural": True,
+                        "category_fit": True,
+                        "jd_link": True,
+                        "reason": "must ask how they framed an unclear problem" if rejected else "ok",
+                    }
+                )
+            if "Rewrite this question" in blob:
+                if "toughest security" in blob:
+                    return repairs["problem_solving"]
+                return repairs["communication"]
+            return ""
+
+        previous = os.environ.get("AI_STUB")
+        os.environ["AI_STUB"] = "0"
+        kept = []
+        try:
+            with patch("question_generation.GROQ_API_KEY", "test-key"), patch(
+                "question_generation.complete_chat", side_effect=complete
+            ):
+                for dimension, text in incoming.items():
+                    kept.append(
+                        shape_question_text(
+                            text,
+                            role="Product Manager",
+                            dimension=dimension,
+                            main_index=1,
+                            resume=PM_RESUME,
+                            priors=[],
+                            technical_rule="",
+                            use_model=True,
+                            sources=PM_JD,
+                        )
+                    )
+        finally:
+            if previous is None:
+                os.environ.pop("AI_STUB", None)
+            else:
+                os.environ["AI_STUB"] = previous
+        generics = [_generic_question("Product Manager", dimension) for dimension in incoming]
+        bare = [text for text in kept if text in generics]
+        # The logged interview fell back on 3 of 4 categories. This replay keeps all 4.
+        self.assertEqual(len(bare), 0)
+        self.assertEqual(len(kept), 4)
+        self.assertEqual(kept[0], repairs["problem_solving"])
+        self.assertEqual(kept[1], repairs["communication"])
+        for text in kept:
+            self.assertEqual(question_quality_issues(text, PM_RESUME, "", "Abhilash N L", PM_JD), [])
 
 
 PM_JD = """Job Title: Product Manager

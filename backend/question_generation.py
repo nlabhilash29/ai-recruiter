@@ -26,7 +26,7 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 # Bump when the scoring or question prompts change in a way a trace should name.
-PROMPT_VERSION = "rubric-v1.7"
+PROMPT_VERSION = "rubric-v1.8"
 
 # Static scoring rules. Tests lock the calibration lines; the model still has to follow them.
 # The extra lines about English and specific feedback are prompt-only. The judge flags they
@@ -1448,10 +1448,11 @@ Write each question yourself as one natural sentence. Do not fill a template.
 {job_need_brief(jd_content, plan["role_label"])}
 Never mention the candidate's name. Never use Currently, Present, Now, or a month as a company or place.
 A communication question is about explaining, presenting, convincing, pitching, or helping stakeholders understand. Do not ask a metrics question in that slot.
-Example for communication: {_FEW_SHOT_BY_DIMENSION["communication"]}
-Example for problem_solving: {_FEW_SHOT_BY_DIMENSION["problem_solving"]}
-Example for ownership: {_FEW_SHOT_BY_DIMENSION["ownership"]}
-Example for collaboration: {_FEW_SHOT_BY_DIMENSION["collaboration"]}
+These are patterns from a different job. Do not copy their wording, companies, or products.
+Pattern for communication: {_FEW_SHOT_BY_DIMENSION["communication"]}
+Pattern for problem_solving: {_FEW_SHOT_BY_DIMENSION["problem_solving"]}
+Pattern for ownership: {_FEW_SHOT_BY_DIMENSION["ownership"]}
+Pattern for collaboration: {_FEW_SHOT_BY_DIMENSION["collaboration"]}
 {entity_brief(extract_entities(resume_content, jd_content))}
 question_type must be one of: problem_solving, communication, ownership, collaboration.
 Write one question for each, in that order. Do not write a role-knowledge question.
@@ -1795,22 +1796,32 @@ _CATEGORY_CUES = {
         re.I,
     ),
 }
+# Patterns only. They use a different domain on purpose so the model cannot copy them onto this resume.
 _FEW_SHOT_BY_DIMENSION = {
     "problem_solving": (
-        "What security problem was hardest while you built the AI Agent Studio trust layer "
-        "at Freshworks for an enterprise IT launch?"
+        "The job has to keep a payments launch from slipping. "
+        "What was the hardest outage you worked through when a checkout change went wrong?"
     ),
     "communication": (
-        "How did you explain the AI Fluency Score to stakeholders at HackerRank "
-        "who were unfamiliar with AI assessments?"
+        "This role has to walk a buyer through a pricing change. "
+        "How did you present a price increase to a customer who had not asked for it?"
     ),
-    "role_knowledge": "How did you measure the impact of the AI Fluency Score at HackerRank?",
+    "role_knowledge": "How did you measure whether a pricing change actually changed renewal?",
     "ownership": (
-        "What did you personally decide at Freshworks to drive adoption of a new AI capability?"
+        "The job owns whether a feature is used. "
+        "What did you personally decide when a feature shipped and almost nobody turned it on?"
     ),
     "collaboration": (
-        "Where did you disagree with security or engineering about the trust layer at Freshworks?"
+        "This role depends on finance and engineering agreeing. "
+        "Where did you disagree with finance about a deadline you could not move?"
     ),
+}
+_CATEGORY_VERBS = {
+    "problem_solving": "solved a hard problem",
+    "communication": "explained a difficult point to stakeholders",
+    "ownership": "personally decided what to do",
+    "collaboration": "disagreed with someone you depended on",
+    "role_knowledge": "showed how you knew the work met the bar",
 }
 _ROLE_NEED_FRAME = re.compile(r"\b(?:the|this)\s+(?:role|job|position)\b", re.IGNORECASE)
 _JD_STOP = _STOP_WORDS | _ROLE_WORDS | _GENERIC_ENTITY_NOUNS | _TEMPORAL_WORDS | {
@@ -1830,9 +1841,10 @@ _JUDGE_FORMAT = {
                 "acceptable": {"type": "boolean"},
                 "natural": {"type": "boolean"},
                 "category_fit": {"type": "boolean"},
+                "jd_link": {"type": "boolean"},
                 "reason": {"type": "string"},
             },
-            "required": ["acceptable", "natural", "category_fit", "reason"],
+            "required": ["acceptable", "natural", "category_fit", "jd_link", "reason"],
         },
     },
 }
@@ -1990,22 +2002,85 @@ def _phrase_is_verified(phrase: str, entities: List[ResumeEntity]) -> bool:
     return False
 
 
+def extract_job_needs(job_text: str) -> List[str]:
+    """Short responsibility, skill, or challenge phrases from a job description."""
+    needs = []
+    seen = set()
+    for raw_line in (job_text or "").splitlines():
+        line = raw_line.strip(" \t-•")
+        if not line:
+            continue
+        if re.match(r"(?i)(job title|title|role|position|company|location)\s*:", line):
+            continue
+        heading = re.sub(r"[^a-z ]", "", line.lower()).strip()
+        if heading in _SECTION_HEADINGS:
+            continue
+        for part in re.split(r"[.;]|(?:\s+-\s+)", line):
+            phrase = " ".join(part.split()).strip(" ,;:-")
+            words = [word for word in re.findall(r"[A-Za-z][A-Za-z0-9'+-]*", phrase) if word.lower() not in _JD_STOP]
+            if len(words) < 2 or len(phrase.split()) > 14:
+                continue
+            key = phrase.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            needs.append(phrase)
+            if len(needs) == 4:
+                return needs
+    return needs
+
+
+def _token_stem(word: str) -> str:
+    return re.sub(r"(ing|ed|es|s)$", "", word.lower())
+
+
 def job_need_issue(text: str, job_text: str = "") -> Optional[str]:
-    """When a job description exists, the question has to reflect one of its needs."""
+    """When a job description exists, the question has to use one of its need phrases."""
     job = (job_text or "").strip()
     if not job:
         return None
-    if _ROLE_NEED_FRAME.search(text or ""):
-        return None
-    job_tokens = {
-        word.lower()
-        for word in re.findall(r"[A-Za-z][A-Za-z0-9'+-]{3,}", job)
-        if word.lower() not in _JD_STOP
-    }
-    question_tokens = {word.lower() for word in re.findall(r"[A-Za-z][A-Za-z0-9'+-]{3,}", text or "")}
-    if job_tokens & question_tokens:
-        return None
+    needs = extract_job_needs(job)
+    if not needs:
+        return None if _ROLE_NEED_FRAME.search(text or "") else "missing_job_need"
+    question_stems = {_token_stem(word) for word in re.findall(r"[A-Za-z][A-Za-z0-9'+-]{3,}", text or "")}
+    for need in needs:
+        need_stems = {
+            _token_stem(word)
+            for word in re.findall(r"[A-Za-z][A-Za-z0-9'+-]{3,}", need)
+            if word.lower() not in _JD_STOP and len(_token_stem(word)) >= 4
+        }
+        if len(need_stems) >= 2 and len(need_stems & question_stems) >= 2:
+            return None
+        if len(need_stems) == 1 and need_stems <= question_stems:
+            return None
     return "missing_job_need"
+
+
+def jd_aware_fallback(role_label: str, dimension: str, job_text: str = "") -> str:
+    """A last-resort question that still names a job need, so it is not a bare generic."""
+    role = (role_label or "this role").strip() or "this role"
+    verb = _CATEGORY_VERBS.get(dimension) or "handled the work"
+    needs = extract_job_needs(job_text)
+    if not needs:
+        if (job_text or "").strip():
+            return f"This role is a {role}; tell me about a time you {verb}?"
+        return _generic_question(role, dimension)
+    need = " ".join(needs[0].split()[:8])
+    return f"This role involves {need}; tell me about a time you {verb}?"
+
+
+def copied_example_issue(text: str) -> Optional[str]:
+    def norm(value: str) -> str:
+        return re.sub(r"[^a-z0-9]+", " ", (value or "").lower()).strip()
+
+    current = norm(text)
+    if not current:
+        return None
+    for example in _FEW_SHOT_BY_DIMENSION.values():
+        pieces = [example, *re.split(r"(?<=[.!?])\s+", example)]
+        if any(current == norm(piece) for piece in pieces if norm(piece)):
+            return "copied_example"
+    return None
 
 
 def job_need_brief(job_text: str, role_label: str) -> str:
@@ -2057,6 +2132,8 @@ def question_quality_issues(
         issues.append("category_fit")
     if job_need_issue(cleaned, job_text):
         issues.append("missing_job_need")
+    if copied_example_issue(cleaned):
+        issues.append("copied_example")
     return issues
 
 
@@ -2070,17 +2147,48 @@ def is_acceptable_question(
     return not question_quality_issues(text, sources, dimension, candidate_name, job_text)
 
 
+def _proper_nouns(sources: str) -> set:
+    """Capitals that are names, not just the first word of a sentence, line, or heading."""
+    proper = set()
+    for raw_line in (sources or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if re.sub(r"[^a-z ]", "", line.lower()).strip() in _SECTION_HEADINGS:
+            continue
+        if re.fullmatch(r"[A-Z][A-Za-z0-9]+(?:\s+[A-Z][A-Za-z0-9]+){0,2}", line) and not line.endswith("."):
+            for word in re.findall(r"[A-Z][a-z]{2,}", line):
+                if _is_real_proper_noun(word):
+                    proper.add(word)
+            continue
+        for match in re.finditer(r"\b([A-Z][a-z]{2,})\b", line):
+            if match.start() == 0 or re.search(r"[.!?]\s*$", line[: match.start()]):
+                continue
+            word = match.group(1)
+            if not _is_real_proper_noun(word):
+                continue
+            proper.add(word)
+    return proper
+
+
+def _is_real_proper_noun(word: str) -> bool:
+    lowered = word.lower()
+    return (
+        lowered not in _IGNORE_CAPITALS
+        and lowered not in _ROLE_WORDS
+        and lowered not in _GENERIC_ENTITY_NOUNS
+        and lowered not in _JD_STOP
+    )
+
+
 def _lowercased_proper_noun(question: str, sources: str) -> str:
-    """A name from the resume or job description that lost its capital letter."""
+    """A real proper noun from the documents that the question wrote in lowercase."""
     if not sources:
         return ""
-    for match in re.finditer(r"\b([A-Z][a-z]{3,})\b", sources):
-        word = match.group(1)
-        if word.lower() in _IGNORE_CAPITALS:
+    for word in _proper_nouns(sources):
+        if re.search(rf"\b{re.escape(word)}\b", question or ""):
             continue
-        if re.search(rf"\b{re.escape(word)}\b", question):
-            continue
-        if re.search(rf"\b{re.escape(word.lower())}\b", question):
+        if re.search(rf"\b{re.escape(word.lower())}\b", question or ""):
             return word
     return ""
 
@@ -2353,7 +2461,26 @@ def _question_from_model_text(raw: str) -> str:
     return text
 
 
-def _llm_shorten(text: str, role: str) -> str:
+def _rewrite_brief(role: str, dimension: str, job_text: str, failed_checks: Optional[List[str]]) -> str:
+    needs = extract_job_needs(job_text) if (job_text or "").strip() else []
+    need_line = "; ".join(needs) if needs else "the work this role typically does"
+    checks = ", ".join(failed_checks or []) or "none"
+    return (
+        f"Role: {role}. Category: {dimension}.\n"
+        f"Failed checks: {checks}.\n"
+        f"The rewrite must connect one of these job needs to the candidate's experience: {need_line}.\n"
+        f"Job description:\n{(job_text or 'None provided.')[:1500]}\n"
+    )
+
+
+def _llm_shorten(
+    text: str,
+    role: str,
+    *,
+    dimension: str = "",
+    job_text: str = "",
+    failed_checks: Optional[List[str]] = None,
+) -> str:
     try:
         raw = complete_chat(
             [
@@ -2365,8 +2492,8 @@ def _llm_shorten(text: str, role: str) -> str:
                     "role": "user",
                     "content": (
                         "Rewrite this as one question. One sentence, at most 25 words, one ask, one question mark. "
-                        f"Keep the role ({role}) and at most one short resume anchor. "
-                        "Do not add a second ask.\n"
+                        "Keep one job need and at most one company or project. Do not add a second ask.\n"
+                        f"{_rewrite_brief(role, dimension, job_text, failed_checks)}\n"
                         f"Question: {text}"
                     ),
                 },
@@ -2388,6 +2515,8 @@ def _llm_regenerate(
     technical_rule: str,
     priors: List[str],
     resume: str,
+    job_text: str = "",
+    failed_checks: Optional[List[str]] = None,
 ) -> str:
     focus, blurb = _FOCUS_BY_DIMENSION.get(dimension, ("this area", "one requirement of the role"))
     asked = "\n".join(f"- {item}" for item in priors if item) or "None yet."
@@ -2401,11 +2530,13 @@ def _llm_regenerate(
                 {
                     "role": "user",
                     "content": (
-                        "The previous question overlapped an earlier one or reused a resume anchor. "
+                        "The previous question overlapped an earlier one or failed a check. "
                         f"Write a different question for this focus: {focus} ({blurb}). "
                         "One sentence, at most 25 words, one ask, one question mark. "
+                        "Connect one job need to the candidate's experience. "
                         "Do not use a resume project, result, or phrase already used.\n"
-                        f"Role: {role}.\n{technical_rule}\n"
+                        f"{technical_rule}\n"
+                        f"{_rewrite_brief(role, dimension, job_text, failed_checks)}\n"
                         f"Already asked:\n{asked}\n\n"
                         f"Resume:\n{(resume or '')[:2000]}\n\n"
                         f"Overlapping question: {text}"
@@ -2430,11 +2561,15 @@ def _role_is_non_technical(role: str) -> bool:
 
 def judge_question_with_model(text: str, dimension: str, role: str, job_text: str = "") -> Optional[bool]:
     """False when the model rejects the question. None when the judge was not consulted."""
+    judge_question_with_model.last_reason = ""
     if ai_stub_enabled() or not GROQ_API_KEY or not (text or "").strip():
         return None
     cue = {
         "communication": "It must ask how they explained, aligned, or persuaded.",
-        "problem_solving": "It must ask how they framed or chose an approach to an unclear problem.",
+        "problem_solving": (
+            "Accept a hardest or toughest challenge, a problem they solved, or how they framed "
+            "and chose an approach. Do not reject it only because it does not say 'unclear problem'."
+        ),
         "role_knowledge": "It must ask how they knew the work met the bar, including a result or measure.",
         "ownership": "It must ask what they personally decided or delivered.",
         "collaboration": "It must ask how they worked through a disagreement or a dependency.",
@@ -2474,14 +2609,37 @@ def judge_question_with_model(text: str, dimension: str, role: str, job_text: st
         data = _try_json(raw) or {}
         if "acceptable" not in data:
             return None
-        return bool(data.get("acceptable") and data.get("natural", True) and data.get("category_fit", True))
+        judge_question_with_model.last_reason = str(data.get("reason") or "")
+        ok = bool(data.get("acceptable") and data.get("natural", True) and data.get("category_fit", True))
+        if (job_text or "").strip() and "jd_link" in data and not data.get("jd_link"):
+            ok = False
+        return ok
     except Exception as exc:
         logger.error("Question judge failed: %s", exc)
         return None
 
 
-def _llm_repair(text: str, *, role: str, dimension: str, technical_rule: str, resume: str) -> str:
-    """Ask once for a grammatical rewrite. An empty string means the caller should fall back."""
+def _log_question_rejection(dimension: str, text: str, checks: List[str], judge_reason: str = "") -> None:
+    logger.info(
+        "Question rejected dimension=%s checks=%s judge_reason=%s text=%s",
+        dimension,
+        ",".join(checks) or "none",
+        judge_reason or "",
+        " ".join((text or "").split()),
+    )
+
+
+def _llm_repair(
+    text: str,
+    *,
+    role: str,
+    dimension: str,
+    technical_rule: str,
+    resume: str,
+    job_text: str = "",
+    failed_checks: Optional[List[str]] = None,
+) -> str:
+    """Ask once for a rewrite that fixes the failed checks. Empty means the caller should fall back."""
     try:
         raw = complete_chat(
             [
@@ -2493,8 +2651,10 @@ def _llm_repair(text: str, *, role: str, dimension: str, technical_rule: str, re
                     "role": "user",
                     "content": (
                         f"{_QUESTION_LANGUAGE_RULES}\n"
-                        f"Role: {role}. Focus: {dimension}.\n{technical_rule}\n"
-                        "One sentence, at most 25 words, one ask, one question mark.\n"
+                        f"{technical_rule}\n"
+                        f"{_rewrite_brief(role, dimension, job_text, failed_checks)}\n"
+                        "One sentence, at most 25 words, one ask, one question mark. "
+                        "Do not copy an example. Connect one job need to the candidate's experience.\n"
                         f"Resume:\n{(resume or '')[:2000]}\n\n"
                         f"Rewrite this question:\n{text}"
                     ),
@@ -2522,15 +2682,28 @@ def shape_question_text(
     sources: str = "",
 ) -> str:
     """Shorten, drop a repeated anchor, then reject a broken question."""
-    fallback = fallback_question(role, dimension, main_index, resume, priors)["question_text"]
+    spoken_name = candidate_name_from_resume(resume)
     context = "\n".join(part for part in (resume, sources) if part)
+    fallback = jd_aware_fallback(role, dimension, sources) if (sources or "").strip() else fallback_question(
+        role, dimension, main_index, resume, priors
+    )["question_text"]
     reason = None
+
+    def issues_for(candidate: str) -> List[str]:
+        return question_quality_issues(candidate, context, dimension, spoken_name, sources)
+
     if not use_model or not (text or "").strip():
         reason = "no_model_text"
         result = fallback
     else:
         def shorten(current: str) -> str:
-            return _llm_shorten(current, role)
+            return _llm_shorten(
+                current,
+                role,
+                dimension=dimension,
+                job_text=sources,
+                failed_checks=issues_for(current),
+            )
 
         short = coerce_short_question(text, shorten, fallback)
 
@@ -2542,6 +2715,8 @@ def shape_question_text(
                 technical_rule=technical_rule,
                 priors=priors,
                 resume=resume,
+                job_text=sources,
+                failed_checks=issues_for(current),
             )
 
         unique = coerce_unique_question(short, priors, resume, regenerate, fallback)
@@ -2564,13 +2739,18 @@ def shape_question_text(
                     dimension=dimension,
                     technical_rule=technical_rule,
                     resume=resume,
+                    job_text=sources,
+                    failed_checks=issues_for(current),
                 )
 
+            if not is_acceptable_question(unique, context, dimension, spoken_name, sources):
+                _log_question_rejection(dimension, unique, issues_for(unique))
             repaired = coerce_acceptable_question(
                 unique,
                 repair,
                 fallback,
                 context,
+                attempts=1,
                 dimension=dimension,
                 candidate_name=candidate_name_from_resume(resume),
                 job_text=sources,
@@ -2582,19 +2762,32 @@ def shape_question_text(
         reason = "coding_for_non_tech"
         safe = fallback if not is_coding_question(fallback) else fallback_question(role, dimension, main_index, "", priors)["question_text"]
         result = safe
-    spoken_name = candidate_name_from_resume(resume)
     if not is_acceptable_question(result, context, dimension, spoken_name, sources):
-        generic = _generic_question(role, dimension)
-        result = generic if is_acceptable_question(generic, context, dimension, spoken_name, sources) else fallback
+        _log_question_rejection(dimension, result, issues_for(result))
+        result = fallback
         reason = reason or "quality"
     if (
         use_model
-        and reason not in {"coding_for_non_tech", "no_model_text", "length_or_overlap"}
-        and result != _generic_question(role, dimension)
+        and reason not in {"coding_for_non_tech", "no_model_text", "length_or_overlap", "quality"}
         and judge_question_with_model(result, dimension, role, sources) is False
     ):
-        result = _generic_question(role, dimension)
-        reason = "judge"
+        judge_reason = getattr(judge_question_with_model, "last_reason", "")
+        _log_question_rejection(dimension, result, ["judge"], judge_reason)
+        rewritten = _llm_repair(
+            result,
+            role=role,
+            dimension=dimension,
+            technical_rule=technical_rule,
+            resume=resume,
+            job_text=sources,
+            failed_checks=["judge"],
+        )
+        if rewritten and is_acceptable_question(rewritten, context, dimension, spoken_name, sources) and is_short_question(rewritten):
+            result = rewritten
+            reason = None
+        else:
+            result = fallback
+            reason = "judge"
     if result == fallback or reason in {"coding_for_non_tech", "quality", "judge"}:
         if reason is None:
             reason = "replaced_with_fallback"
@@ -2756,7 +2949,8 @@ def _generate_next_main_question(
                         "No second ask, and no \"and how\", \"and what\", or \"and why\".\n"
                         "Write the whole question yourself. Do not fill a template.\n"
                         f"{job_need_brief(jd_content, plan['role_label'])}\n"
-                        f"A good {dimension} question sounds like: {_FEW_SHOT_BY_DIMENSION.get(dimension, '')}\n"
+                        "The pattern below is from a different job. Do not copy its wording, company, or product.\n"
+                        f"Pattern for {dimension}: {_FEW_SHOT_BY_DIMENSION.get(dimension, '')}\n"
                         "A communication question is about explaining, presenting, convincing, or stakeholders. "
                         "Do not ask a metrics question for communication.\n"
                         "Never mention the candidate's name. Never use Currently, Present, Now, or a month as a place.\n"
