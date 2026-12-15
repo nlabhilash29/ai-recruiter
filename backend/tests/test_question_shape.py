@@ -284,7 +284,7 @@ class QuestionShapeTests(unittest.TestCase):
     def test_score_reason_explains_the_score_and_is_not_the_quote(self):
         schema = ANALYSIS_RESPONSE_FORMAT["json_schema"]["schema"]
         self.assertIn("score_reason", schema["required"])
-        self.assertEqual(PROMPT_VERSION, "rubric-v1.4")
+        self.assertEqual(PROMPT_VERSION, "rubric-v1.5")
         thin = asyncio.run(analyze_response("What did you decide?", "Yes.", role_family="product_manager"))
         self.assertTrue(thin["not_assessed"])
         self.assertEqual(thin["score_reason"], "The answer is too thin to assess.")

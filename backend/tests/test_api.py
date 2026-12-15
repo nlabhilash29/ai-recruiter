@@ -168,8 +168,19 @@ class RecruiterDocumentFlowTests(unittest.TestCase):
         self.assertEqual(created.json()["status"], "ready")
         self.assertEqual(created.json()["main_question_target"], 5)
         self.assertEqual(created.json()["role_family"], "software_developer")
-        self.assertEqual(len(created.json()["questions"]), 1)
+        self.assertEqual(len(created.json()["questions"]), 5)
         self.assertEqual(len(created.json()["evaluation"]), 5)
+        shown = []
+        for item in created.json()["evaluation"]:
+            self.assertTrue(item["id"])
+            self.assertTrue(item["label"])
+            self.assertTrue(item["description"])
+            self.assertTrue(item["questions"])
+            for question in item["questions"]:
+                self.assertTrue(question["question_text"].endswith("?"))
+                shown.append(question["question_text"])
+        stored = [question["question_text"] for question in created.json()["questions"]]
+        self.assertEqual(sorted(shown), sorted(stored))
         self.assertTrue(created.json()["message"])
 
         ready = client.get(f"/interview/validate/{interview_id}")
@@ -266,7 +277,7 @@ class InterviewLoopTests(unittest.TestCase):
         interview_id = created.json()["interview_id"]
         self.assertEqual(created.json()["question_mode"], "dynamic")
         self.assertEqual(created.json()["main_question_target"], 5)
-        self.assertEqual(len(created.json()["questions"]), 1)
+        self.assertEqual(len(created.json()["questions"]), 5)
 
         for expected_answer_count in range(1, 6):
             answer = client.post(
@@ -373,8 +384,19 @@ class InterviewLoopTests(unittest.TestCase):
         self.assertEqual(created.json()["question_mode"], "dynamic")
         self.assertEqual(created.json()["main_question_target"], 5)
         self.assertEqual(created.json()["role_family"], "product_manager")
-        self.assertEqual(len(created.json()["questions"]), 1)
+        self.assertEqual(len(created.json()["questions"]), 5)
         self.assertEqual(len(created.json()["evaluation"]), 5)
+        shown = []
+        for item in created.json()["evaluation"]:
+            self.assertTrue(item["id"])
+            self.assertTrue(item["label"])
+            self.assertTrue(item["description"])
+            self.assertTrue(item["questions"])
+            for question in item["questions"]:
+                self.assertTrue(question["question_text"].endswith("?"))
+                shown.append(question["question_text"])
+        stored = [question["question_text"] for question in created.json()["questions"]]
+        self.assertEqual(sorted(shown), sorted(stored))
 
     def test_candidate_name_and_short_role_title(self):
         long_jd = (
@@ -488,6 +510,55 @@ class InterviewLoopTests(unittest.TestCase):
         )
         self.assertEqual(rejected.status_code, 400)
         self.assertIn("pdf", rejected.json()["detail"].lower())
+
+    def test_evaluation_lists_every_question_in_a_category(self):
+        from rubric import rubric_for
+
+        plan = rubric_for("product_manager")
+        evaluation = main._evaluation(
+            plan,
+            [
+                {
+                    "id": "q1",
+                    "dimension": "problem_solving",
+                    "question_text": "What unclear problem did you choose to solve as a Product Manager?",
+                    "fallback": False,
+                },
+                {
+                    "id": "q2",
+                    "dimension": "problem_solving",
+                    "question_text": "What tradeoff did you weigh on the checkout rewrite?",
+                    "fallback": True,
+                },
+                {
+                    "category": "Communication",
+                    "question_text": "How did you explain a difficult point outside your team?",
+                    "fallback": True,
+                },
+            ],
+        )
+        self.assertEqual([item["id"] for item in evaluation], [
+            "problem_solving",
+            "communication",
+            "role_knowledge",
+            "ownership",
+            "collaboration",
+        ])
+        problem = evaluation[0]
+        self.assertEqual(problem["label"], "Problem solving")
+        self.assertTrue(problem["description"])
+        self.assertEqual(
+            [item["question_text"] for item in problem["questions"]],
+            [
+                "What unclear problem did you choose to solve as a Product Manager?",
+                "What tradeoff did you weigh on the checkout rewrite?",
+            ],
+        )
+        self.assertTrue(problem["questions"][1]["fallback"])
+        communication = evaluation[1]
+        self.assertEqual(len(communication["questions"]), 1)
+        self.assertTrue(communication["questions"][0]["fallback"])
+        self.assertEqual(evaluation[2]["questions"], [])
 
     def test_video_requires_openai_key_when_stub_is_off(self):
         previous = os.environ.get("AI_STUB")
