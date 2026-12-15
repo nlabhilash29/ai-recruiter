@@ -28,6 +28,15 @@ test("a missed answer replays the question once, then moves on without another r
   expect(turn.vad("silence")).toBe("upload");
 });
 
+test("a blocked playback still reaches listening and then uploads on a pause", () => {
+  const turn = createTurnController();
+  turn.startPlayback("q1");
+  expect(turn.playbackEnded()).toBe("listen");
+  expect(turn.mode).toBe("listening");
+  expect(turn.vad("silence")).toBe("upload");
+  expect(turn.mode).toBe("uploading");
+});
+
 test("a failed upload stays on the same question until a retry advances", () => {
   const turn = createTurnController();
   turn.startPlayback("q1");

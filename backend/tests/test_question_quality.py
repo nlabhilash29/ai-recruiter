@@ -17,8 +17,10 @@ os.environ.setdefault("GROQ_API_KEY", "")
 from question_generation import (
     _lowercased_proper_noun as _lowercased_name,
     coerce_acceptable_question,
+    complete_chat,
     copied_example_issue,
     extract_entities,
+    extract_job_needs,
     fallback_question,
     generate_interview_questions,
     generate_next_main_question,
@@ -26,6 +28,7 @@ from question_generation import (
     is_acceptable_question,
     jd_aware_fallback,
     question_quality_issues,
+    shape_question_text,
 )
 
 REPORTED = [
@@ -325,7 +328,9 @@ class QuestionQualityTests(unittest.TestCase):
         self.assertIn("missing_job_need", question_quality_issues(generic, PM_RESUME, "problem_solving", "Abhilash N L", PM_JD))
         self.assertEqual(question_quality_issues(generic, PM_RESUME, "problem_solving", "Abhilash N L", ""), [])
         one_word = "What unclear problem did you solve when trust came up as a Product Manager?"
-        self.assertIn("missing_job_need", question_quality_issues(one_word, PM_RESUME, "problem_solving", "Abhilash N L", PM_JD))
+        self.assertNotIn("missing_job_need", question_quality_issues(one_word, PM_RESUME, "problem_solving", "Abhilash N L", PM_JD))
+        unrelated = "What unclear problem did you solve while migrating a payments ledger?"
+        self.assertIn("missing_job_need", question_quality_issues(unrelated, PM_RESUME, "problem_solving", "Abhilash N L", PM_JD))
 
     def test_fallback_rate_drops_for_specific_questions(self):
         """Offline comparison of the old slot rule versus the current gate. No model calls."""
@@ -398,8 +403,9 @@ class QuestionQualityTests(unittest.TestCase):
 
     def test_jd_aware_fallback_names_a_job_need(self):
         text = jd_aware_fallback("Product Manager", "problem_solving", PM_JD)
-        self.assertIn("Launch AI agents", text)
+        self.assertIn("launching AI agents", text)
         self.assertIn("solved a hard problem", text)
+        self.assertNotIn("This role involves", text)
         self.assertEqual(
             question_quality_issues(text, PM_RESUME, "problem_solving", "Abhilash N L", PM_JD),
             [],
@@ -462,7 +468,7 @@ class QuestionQualityTests(unittest.TestCase):
         self.assertFalse(question["fallback"])
         repair_prompts = [item for item in prompts if "Rewrite this question" in item]
         self.assertTrue(repair_prompts)
-        self.assertIn("Launch AI agents", repair_prompts[-1])
+        self.assertIn("launch AI agents", repair_prompts[-1])
         self.assertIn("judge", repair_prompts[-1])
 
     def test_mock_generation_fallback_rate_on_the_production_case(self):
@@ -535,6 +541,119 @@ class QuestionQualityTests(unittest.TestCase):
         for text in kept:
             self.assertEqual(question_quality_issues(text, PM_RESUME, "", "Abhilash N L", PM_JD), [])
 
+    def test_needs_come_from_responsibilities_not_the_culture_blurb(self):
+        needs = extract_job_needs(REAL_STYLE_JD)
+        blob = " ".join(needs).lower()
+        self.assertNotIn("team operates", blob)
+        self.assertNotIn("close proximity", blob)
+        self.assertNotIn("apac", blob)
+        self.assertTrue(any("security" in need or "trust" in need for need in needs))
+        self.assertTrue(any(need.split()[0] in {"own", "explain", "decide", "work"} for need in needs))
+        linked = (
+            "When you built the security and trust layer for AI Agent Studio at Freshworks, "
+            "how did you troubleshoot the policy-based ACL challenges?"
+        )
+        self.assertNotIn(
+            "missing_job_need",
+            question_quality_issues(linked, PM_RESUME, "problem_solving", "Abhilash N L", REAL_STYLE_JD),
+        )
+        seen = set()
+        for dimension in ("problem_solving", "communication", "ownership", "collaboration"):
+            text = jd_aware_fallback("Product Manager", dimension, REAL_STYLE_JD)
+            self.assertNotIn("The team operates", text)
+            self.assertNotIn("This role involves The", text)
+            self.assertNotRegex(text, r"This role involves\s+[A-Z]")
+            self.assertTrue(text.endswith("?"))
+            self.assertEqual(
+                question_quality_issues(text, PM_RESUME, dimension, "Abhilash N L", REAL_STYLE_JD),
+                [],
+                text,
+            )
+            seen.add(text)
+        self.assertEqual(len(seen), 4)
+
+    def test_a_question_that_only_misses_the_job_link_is_kept(self):
+        original = "What was the toughest outage you solved while migrating a payments ledger?"
+
+        def complete(messages, **_kwargs):
+            blob = str(messages)
+            if "You judge one interview question" in blob:
+                return json.dumps(
+                    {
+                        "acceptable": True,
+                        "natural": True,
+                        "category_fit": True,
+                        "jd_link": False,
+                        "reason": "no job link",
+                    }
+                )
+            return original
+
+        previous = os.environ.get("AI_STUB")
+        os.environ["AI_STUB"] = "0"
+        try:
+            with patch("question_generation.GROQ_API_KEY", "test-key"), patch(
+                "question_generation.complete_chat", side_effect=complete
+            ):
+                text = shape_question_text(
+                    original,
+                    role="Product Manager",
+                    dimension="problem_solving",
+                    main_index=1,
+                    resume=PM_RESUME,
+                    priors=[],
+                    technical_rule="",
+                    use_model=True,
+                    sources=REAL_STYLE_JD,
+                )
+        finally:
+            if previous is None:
+                os.environ.pop("AI_STUB", None)
+            else:
+                os.environ["AI_STUB"] = previous
+        self.assertEqual(text, original)
+        self.assertNotIn("This role requires", text)
+        self.assertNotIn("The team operates", text)
+
+    def test_rate_limit_backs_off_then_returns_the_completion(self):
+        calls = {"n": 0}
+
+        class RateLimit(Exception):
+            def __init__(self):
+                super().__init__("429 too many requests")
+                self.status_code = 429
+
+        class Response:
+            class Choice:
+                class Message:
+                    content = "What security problem did you solve?"
+
+                message = Message()
+
+            choices = [Choice()]
+            usage = None
+
+        class Completions:
+            def create(self, **_kwargs):
+                calls["n"] += 1
+                if calls["n"] < 3:
+                    raise RateLimit()
+                return Response()
+
+        class Client:
+            class Chat:
+                completions = Completions()
+
+            chat = Chat()
+
+        with patch("question_generation.GROQ_API_KEY", "test-key"), patch(
+            "question_generation.get_client", return_value=Client()
+        ), patch("question_generation.time.sleep") as slept:
+            text = complete_chat([{"role": "user", "content": "hi"}], max_completion_tokens=40)
+        self.assertEqual(text, "What security problem did you solve?")
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(len(slept.call_args_list), 2)
+
 
 PM_JD = """Job Title: Product Manager
 Launch AI agents for enterprise IT.
@@ -555,6 +674,23 @@ Freshworks
 Shipped AI Agents that handled support questions.
 Conversational sourcing co-pilot
 Cut time-to-hire by 50%.
+"""
+
+REAL_STYLE_JD = """Job Title: Product Manager
+
+About the job
+We are building AI agents for enterprise IT teams who need to adopt new capabilities without giving up security or trust. The work spans many regions and the company cares deeply about how people collaborate, learn, and grow together over the long term of their careers here.
+
+The team operates with close proximity to APAC markets, fostering strong partnerships.
+
+Responsibilities
+- Own the launch of AI agents for enterprise IT, including how customers adopt them, how security and trust are designed into the product, and how you measure whether the rollout actually changed the way teams work.
+- Explain AI assessments and the trust model to stakeholders who are unfamiliar with them, and keep the explanation concrete enough that a buyer can repeat it.
+- Decide what ships when security, product, and customer teams disagree about the trust layer, and carry the outcome yourself.
+- Work through disagreements with security and engineering on policy-based access control for the agent platform, including the tradeoffs that take more than a week to settle.
+
+Perks
+- Health insurance and a learning stipend.
 """
 
 
