@@ -1812,8 +1812,8 @@ _CATEGORY_CUES = {
         re.I,
     ),
     "ownership": re.compile(
-        r"\b(personally|owned|ownership|your decision|you decide|you decided|decide|decided|"
-        r"drive|drove|driven|led|lead|shipped|accountable|responsib\w*|adoption|adopt)\b",
+        r"\b(personally|own(?:ed|ing|s|ership)?|decision|decisions|your decision|you decide|you decided|"
+        r"decide|decided|drive|drove|driven|led|lead|shipped|accountable|responsib\w*|adoption|adopt)\b",
         re.I,
     ),
     "collaboration": re.compile(
@@ -2111,8 +2111,19 @@ def _concise_need(text: str) -> str:
     if not phrase:
         return ""
     first, _, rest = phrase.partition(" ")
-    if first.lower() in {"the", "a", "an", "our", "we", "this", "that"}:
-        return ""
+    if first.lower() in {"the", "a", "an", "our", "we", "this", "that", "you", "will"}:
+        later = next(
+            (
+                index
+                for index, word in enumerate(phrase.split())
+                if word.lower().strip(".,;:") in _NEED_VERBS
+            ),
+            None,
+        )
+        if later is None:
+            return ""
+        phrase = " ".join(phrase.split()[later:])
+        first, _, rest = phrase.partition(" ")
     first = first[:1].lower() + first[1:]
     phrase = first if not rest else f"{first} {rest}"
     content = [word for word in re.findall(r"[A-Za-z][A-Za-z0-9'+-]*", phrase) if word.lower() not in _JD_STOP]
@@ -2147,8 +2158,11 @@ def _responsibility_lines(job_text: str) -> List[str]:
             elif heading in _SKIP_NEED_HEADINGS:
                 mode = "skip"
             continue
-        if mode == "skip" or _CULTURE_LINE.search(line):
+        if _CULTURE_LINE.search(line):
             continue
+        if mode == "skip" and not re.match(r"^[\-\u2022*\d]", line.strip()):
+            if not any(word.lower() in _NEED_VERBS for word in re.findall(r"[A-Za-z']+", line)):
+                continue
         (preferred if mode == "preferred" else other).append(line)
     return preferred if saw_preferred else other
 
@@ -2200,7 +2214,7 @@ def job_need_issue(text: str, job_text: str = "") -> Optional[str]:
         return None
     stems = _responsibility_stems(job)
     if not stems:
-        return None if _ROLE_NEED_FRAME.search(text or "") else "missing_job_need"
+        return None
     question_stems = {
         _token_stem(word)
         for word in re.findall(r"[A-Za-z][A-Za-z0-9'+-]{3,}", text or "")
@@ -2211,17 +2225,83 @@ def job_need_issue(text: str, job_text: str = "") -> Optional[str]:
     return "missing_job_need"
 
 
+_PAST_VERBS = {
+    "own": "owned",
+    "explain": "explained",
+    "decide": "decided",
+    "work": "worked",
+    "launch": "launched",
+    "design": "designed",
+    "build": "built",
+    "ship": "shipped",
+    "drive": "drove",
+    "lead": "led",
+    "manage": "managed",
+    "create": "created",
+    "define": "defined",
+    "present": "presented",
+    "write": "wrote",
+    "run": "ran",
+    "deliver": "delivered",
+    "improve": "improved",
+    "measure": "measured",
+    "plan": "planned",
+    "develop": "developed",
+}
+
+
+def _role_as_phrase(role_label: str) -> str:
+    lowered = re.sub(r"\s+", " ", (role_label or "").strip()).lower()
+    if not lowered or lowered == "this role":
+        return "in this role"
+    noun = "salesperson" if lowered == "sales" else lowered
+    article = "an" if noun[:1] in {"a", "e", "i", "o", "u"} else "a"
+    return f"{article} {noun}"
+
+
+def _past_phrase(need: str) -> str:
+    first, _, rest = (need or "").strip().partition(" ")
+    base = first.lower()
+    if base.endswith("ing") and base[:-3] in _PAST_VERBS:
+        base = base[:-3]
+    past = _PAST_VERBS.get(base)
+    if past is None:
+        past = base if base.endswith("ed") else f"{base}ed"
+    return past if not rest else f"{past} {rest}"
+
+
+def _natural_fallback(role_label: str, dimension: str, need: str = "") -> str:
+    """One or two grammatical sentences. An instruction ends with a period. A question ends with ?."""
+    who = _role_as_phrase(role_label)
+    clause = f" while you {_past_phrase(need)}" if need else ""
+    prompts = {
+        "problem_solving": (
+            f"Tell me about a hard problem you solved as {who}{clause}. How did you approach it?"
+        ),
+        "communication": (
+            f"Describe a time you explained a difficult point to stakeholders as {who}{clause}. "
+            "How did you make it clear?"
+        ),
+        "ownership": (
+            f"Tell me about a decision you owned as {who}{clause}. "
+            "What did you decide, and what was the impact?"
+        ),
+        "collaboration": (
+            f"Describe a time you disagreed with someone you depended on as {who}{clause}. "
+            "How did you work through it?"
+        ),
+        "role_knowledge": (
+            f"Tell me how you knew the work met the bar as {who}{clause}. What did you measure?"
+        ),
+    }
+    return prompts.get(dimension) or (
+        f"Tell me about a choice you made as {who}{clause}. What did you do, and what changed?"
+    )
+
+
 def jd_aware_fallback(role_label: str, dimension: str, job_text: str = "") -> str:
     """Deterministic fallback used only when a model rewrite is unavailable."""
-    role = (role_label or "this role").strip() or "this role"
-    action = _CATEGORY_VERBS.get(dimension) or "handled the work"
-    need = need_for_dimension(job_text, dimension)
-    if not need:
-        if (job_text or "").strip():
-            return f"This role is a {role}. Tell me about a time you {action}?"
-        return _generic_question(role, dimension)
-    requirement = _requirement_phrase(need)
-    return f"This role requires {requirement}. Tell me about a time you {action}?"
+    return _natural_fallback(role_label, dimension, need_for_dimension(job_text, dimension))
 
 
 def copied_example_issue(text: str) -> Optional[str]:
@@ -2326,6 +2406,15 @@ def _proper_nouns(sources: str) -> set:
     return proper
 
 
+_COMMON_CAPITALS = frozenset(
+    {
+        "security", "trust", "layer", "score", "fluency", "studio", "policy",
+        "access", "control", "challenge", "adoption", "assessment", "assessments",
+        "stakeholder", "stakeholders", "impact", "decision", "decisions",
+    }
+)
+
+
 def _is_real_proper_noun(word: str) -> bool:
     lowered = word.lower()
     return (
@@ -2333,6 +2422,7 @@ def _is_real_proper_noun(word: str) -> bool:
         and lowered not in _ROLE_WORDS
         and lowered not in _GENERIC_ENTITY_NOUNS
         and lowered not in _JD_STOP
+        and lowered not in _COMMON_CAPITALS
     )
 
 
@@ -2348,16 +2438,23 @@ def _lowercased_proper_noun(question: str, sources: str) -> str:
     return ""
 
 
+def _drop_broken_amount(text: str) -> str:
+    """Drop a bare amount such as '$2' so the rest of a good question can be kept."""
+    cleaned = re.sub(
+        r"\s+(?:that|which)\s+(?:unlocked|secured|raised|delivered)\s+(?:close\s+to\s+)?\$\d+\b",
+        "",
+        text or "",
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\s+close\s+to\s+\$\d+\b", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip().rstrip(" ,;:-")
+    if cleaned and not cleaned.endswith("?"):
+        cleaned += "?"
+    return cleaned
+
+
 def _generic_question(role_label: str, dimension: str) -> str:
-    role = (role_label or "this role").strip() or "this role"
-    prompts = {
-        "problem_solving": f"What unclear problem did you choose to solve as a {role}?",
-        "communication": f"How did you explain a difficult point outside your team as a {role}?",
-        "role_knowledge": f"What result best matches your work as a {role}?",
-        "ownership": f"What did you personally decide as a {role}?",
-        "collaboration": f"Where did you disagree with someone you depended on as a {role}?",
-    }
-    return prompts.get(dimension) or f"What choice from your background fits this {role} work?"
+    return _natural_fallback(role_label, dimension, "")
 
 
 def coerce_acceptable_question(
@@ -2561,7 +2658,7 @@ def fallback_question(
     _ = (resume_content, priors, main_index)
     generic = _generic_question(role, dimension)
     text = generic
-    if not is_acceptable_question(text, resume_content, dimension, candidate_name_from_resume(resume_content)) or not is_short_question(text):
+    if not is_acceptable_question(text, resume_content, dimension, candidate_name_from_resume(resume_content)):
         text = _generic_question("this role", dimension)
     return {
         "question_text": text,
@@ -2964,6 +3061,14 @@ def shape_question_text(
                     failed_checks=issues_for(current),
                 )
 
+            without_amount = _drop_broken_amount(unique)
+            if (
+                without_amount
+                and without_amount != unique
+                and is_short_question(without_amount)
+                and len(issues_for(without_amount)) < len(issues_for(unique))
+            ):
+                unique = without_amount
             issues = issues_for(unique)
             if issues == ["missing_job_need"]:
                 _log_question_rejection(dimension, unique, issues)

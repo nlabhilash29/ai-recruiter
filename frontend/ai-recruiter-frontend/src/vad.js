@@ -1,7 +1,7 @@
 /** Energy-based voice activity for the hands-free interview. */
 
-export const SILENCE_MS = 2800;
-export const NO_SPEECH_MS = 15000;
+export const SILENCE_MS = 2000;
+export const NO_SPEECH_MS = 4000;
 export const SPEECH_HOLD_MS = 400;
 export const MAX_ANSWER_MS = 165000;
 export const THRESHOLD_FLOOR = 0.03;
@@ -24,8 +24,10 @@ export function levelPercent(rms) {
 /**
  * step(rms, nowMs) returns { event, countdown }.
  * event is listening, reprompt, no-speech, silence, or max.
- * Silence is counted only after speech has been heard.
- * countdown is 2, then 1, while the closing silence is underway.
+ * With no speech, two seconds pass, then "Moving on in 2, 1", then the turn ends.
+ * After speech, about two seconds of silence ends the answer.
+ * countdown is 2, then 1, while that closing window is underway.
+ * There is no replay.
  */
 export function createVadController({ threshold = THRESHOLD_FLOOR } = {}) {
   let speechMs = 0;
@@ -66,9 +68,14 @@ export function createVadController({ threshold = THRESHOLD_FLOOR } = {}) {
         else speechMs = 0;
         if (speechMs >= SPEECH_HOLD_MS) speechStarted = true;
         if (!speechStarted && elapsedMs >= NO_SPEECH_MS) {
-          return { event: reprompted ? "no-speech" : "reprompt", countdown: null, speechStarted: false };
+          return { event: "no-speech", countdown: null, speechStarted: false };
         }
-        return { event: "listening", countdown: null, speechStarted };
+        const quietFor = NO_SPEECH_MS - elapsedMs;
+        const countdown =
+          !speechStarted && elapsedMs >= 2000 && quietFor <= 2000
+            ? Math.max(1, Math.ceil(quietFor / 1000))
+            : null;
+        return { event: "listening", countdown, speechStarted };
       }
 
       if (loud) silenceMs = 0;

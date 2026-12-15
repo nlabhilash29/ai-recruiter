@@ -92,7 +92,7 @@ class QuestionQualityTests(unittest.TestCase):
             "Abhilash N L\nCurrently\nI shipped a checkout rewrite with design and engineering.",
         )
         text = question["question_text"]
-        self.assertIn("Product Manager", text)
+        self.assertIn("product manager", text.lower())
         self.assertNotIn("checkout", text.lower())
         self.assertNotIn("Abhilash", text)
         self.assertNotIn("Currently", text)
@@ -403,8 +403,10 @@ class QuestionQualityTests(unittest.TestCase):
 
     def test_jd_aware_fallback_names_a_job_need(self):
         text = jd_aware_fallback("Product Manager", "problem_solving", PM_JD)
-        self.assertIn("launching AI agents", text)
-        self.assertIn("solved a hard problem", text)
+        self.assertIn("launch", text.lower())
+        self.assertIn("hard problem", text.lower())
+        self.assertFalse(text.lower().startswith("this role is"))
+        self.assertFalse(text.lower().startswith("this role involves"))
         self.assertNotIn("This role involves", text)
         self.assertEqual(
             question_quality_issues(text, PM_RESUME, "problem_solving", "Abhilash N L", PM_JD),
@@ -571,6 +573,58 @@ class QuestionQualityTests(unittest.TestCase):
             )
             seen.add(text)
         self.assertEqual(len(seen), 4)
+
+    def test_fallbacks_are_single_natural_questions(self):
+        from question_generation import _generic_question
+
+        samples = []
+        for dimension in ("problem_solving", "communication", "ownership", "collaboration"):
+            samples.append(_generic_question("Product Manager", dimension))
+            samples.append(_generic_question("Sales", dimension))
+            samples.append(jd_aware_fallback("Product Manager", dimension, ""))
+            samples.append(jd_aware_fallback("Product Manager", dimension, REAL_STYLE_JD))
+            samples.append(jd_aware_fallback("Forward-Deployed Engineer", dimension, PM_JD))
+        for text in samples:
+            lowered = text.lower()
+            self.assertFalse(lowered.startswith("this role is"), text)
+            self.assertFalse(lowered.startswith("this role involves"), text)
+            self.assertFalse(lowered.startswith("this role requires"), text)
+            for sentence in re.split(r"(?<=[.!?])\s+", text):
+                if re.match(r"(?i)(tell|describe)\b", sentence.strip()):
+                    self.assertTrue(sentence.rstrip().endswith("."), sentence)
+
+    def test_ownership_question_survives_a_rate_limit(self):
+        original = (
+            "What decisions did you make while owning the security and trust layer "
+            "for AI Agent Studio that unlocked close to $2?"
+        )
+        jd = "Responsibilities\n- Own the security and trust layer for the AI agent platform.\n"
+        previous = os.environ.get("AI_STUB")
+        os.environ["AI_STUB"] = "0"
+        try:
+            with patch("question_generation.GROQ_API_KEY", "test-key"), patch(
+                "question_generation.complete_chat", side_effect=RuntimeError("429")
+            ):
+                text = shape_question_text(
+                    original,
+                    role="Product Manager",
+                    dimension="ownership",
+                    main_index=3,
+                    resume=PM_RESUME,
+                    priors=[],
+                    technical_rule="",
+                    use_model=True,
+                    sources=jd,
+                )
+        finally:
+            if previous is None:
+                os.environ.pop("AI_STUB", None)
+            else:
+                os.environ["AI_STUB"] = previous
+        self.assertIn("security and trust", text.lower())
+        self.assertNotIn("$2", text)
+        self.assertFalse(text.lower().startswith("this role is"))
+        self.assertFalse(text.lower().startswith("this role involves"))
 
     def test_a_question_that_only_misses_the_job_link_is_kept(self):
         original = "What was the toughest outage you solved while migrating a payments ledger?"

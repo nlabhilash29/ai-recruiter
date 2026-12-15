@@ -16,16 +16,15 @@ test("silence after playback uploads once and the next question plays once", () 
   expect(turn.vad("silence")).toBe("ignore");
 });
 
-test("a missed answer replays the question once, then moves on without another replay", () => {
+test("no speech uploads once and never asks for the question to be spoken again", () => {
   const turn = createTurnController();
   turn.startPlayback("q1");
   turn.playbackEnded();
-  expect(turn.vad("reprompt")).toBe("replay");
+  expect(turn.vad("no-speech")).toBe("upload-silent");
   expect(turn.vad("reprompt")).toBe("ignore");
-  expect(turn.playbackEnded()).toBe("listen");
-  expect(turn.vad("reprompt")).toBe("upload-silent");
-  expect(turn.uploaded({ nextKey: "q1", completed: false })).toBe("listen");
-  expect(turn.vad("silence")).toBe("upload");
+  expect(turn.uploaded({ nextKey: "q2", completed: false })).toBe("play-next");
+  turn.playbackEnded();
+  expect(turn.vad("no-speech")).toBe("upload-silent");
 });
 
 test("a blocked playback still reaches listening and then uploads on a pause", () => {

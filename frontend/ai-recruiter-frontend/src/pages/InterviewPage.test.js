@@ -132,8 +132,15 @@ test("blocked question audio still starts listening", async () => {
   expect(await screen.findByText(/^listening/i, {}, { timeout: 4000 })).toBeInTheDocument();
   expect(screen.getByText(/hardest security problem/i)).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: /done answering/i })).not.toBeInTheDocument();
-  await waitFor(() => {
-    expect((global.__posts || []).join(" ")).toMatch(/playback_failed/);
-  });
+  expect(await screen.findByText(/moving on in 2/i, {}, { timeout: 4000 })).toBeInTheDocument();
+  await waitFor(
+    () => {
+      expect((global.__posts || []).join(" ")).toMatch(/talk-video/);
+    },
+    { timeout: 5000 }
+  );
+  const speakCalls = (global.__posts || []).filter((item) => item.includes("/speak"));
+  expect(speakCalls).toHaveLength(1);
+  expect((global.__posts || []).join(" ")).toMatch(/playback_failed/);
   expect((global.__posts || []).join(" ")).toMatch(/listening_started/);
 });

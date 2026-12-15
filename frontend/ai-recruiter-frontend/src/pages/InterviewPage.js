@@ -441,17 +441,7 @@ export default function InterviewPage() {
     listenEpochRef.current += 1;
     const blob = await stopRecorder();
     try {
-      if (action === "replay") {
-        let played = false;
-        try {
-          played = await speakCurrent();
-        } catch (playError) {
-          played = false;
-        }
-        continueAfterPlayback(played, played ? "" : "replay");
-        return;
-      }
-      const silent = action === "upload-silent" || !blob || blob.size < 400;
+      const silent = action === "upload-silent" || action === "replay" || !blob || blob.size < 400;
       await uploadAnswer(silent ? null : blob, silent);
     } catch (requestError) {
       const message = friendlyError(requestError, "Your answer could not be submitted. Please try again.");
