@@ -26,7 +26,7 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 # Bump when the scoring or question prompts change in a way a trace should name.
-PROMPT_VERSION = "rubric-v1.5"
+PROMPT_VERSION = "rubric-v1.6"
 
 # Static scoring rules. Tests lock the calibration lines; the model still has to follow them.
 # The extra lines about English and specific feedback are prompt-only. The judge flags they
@@ -1444,8 +1444,17 @@ No long preamble that restates the resume. A brief anchor clause is fine, such a
 No multi-part questions, and no second ask such as "and how", "and what", or "and why".
 Do not ask generic questions. Do not ask coding, algorithm, debugging, or implementation questions unless the job is a technical role such as a software engineer or developer.
 {_QUESTION_LANGUAGE_RULES}
+Write each question yourself as one natural sentence. Do not fill a template and do not write "in the <fragment> as a <role>".
+Never mention the candidate's name. Never use Currently, Present, Now, or a month as a company or place.
+A communication question must ask how they explained, aligned, or persuaded. Do not ask a metrics question in that slot.
+Example for communication: {_FEW_SHOT_BY_DIMENSION["communication"]}
+Example for problem_solving: {_FEW_SHOT_BY_DIMENSION["problem_solving"]}
+Example for role_knowledge: {_FEW_SHOT_BY_DIMENSION["role_knowledge"]}
+Example for ownership: {_FEW_SHOT_BY_DIMENSION["ownership"]}
+Example for collaboration: {_FEW_SHOT_BY_DIMENSION["collaboration"]}
+{entity_brief(extract_entities(resume_content, jd_content))}
 question_type must be one of: problem_solving, communication, role_knowledge, ownership, collaboration.
-Use problem_solving for strategy, ownership for execution, collaboration for stakeholders, role_knowledge for metrics, and communication for the domain skill.
+Use problem_solving, then communication, then role_knowledge, then ownership, then collaboration, one question each.
 key_points is a short string of 3-4 things to listen for.
 
 Job Description:
@@ -1542,7 +1551,7 @@ _FOCUS_BY_DIMENSION = {
     "ownership": ("execution", "a result this person personally delivered"),
     "collaboration": ("stakeholders", "working with the other people this role depends on"),
     "role_knowledge": ("metrics", "how they knew the work met the bar for this role"),
-    "communication": ("domain skill", "explaining a point that matters in this role"),
+    "communication": ("explaining", "how they explained, aligned, or persuaded someone who did not already agree"),
 }
 _STOP_WORDS = frozenset(
     {
@@ -1733,7 +1742,188 @@ _LEADING_VERB_PREFIX = re.compile(
 )
 
 
-def question_quality_issues(text: str, sources: str = "") -> List[str]:
+_TEMPORAL_WORDS = frozenset(
+    {
+        "currently", "present", "now", "today", "ongoing", "current",
+        "january", "february", "march", "april", "may", "june", "july",
+        "august", "september", "october", "november", "december",
+        "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+    }
+)
+_GENERIC_ENTITY_NOUNS = frozenset(
+    {
+        "agent", "agents", "product", "products", "platform", "tool", "tools",
+        "system", "systems", "app", "application", "team", "work", "role",
+        "project", "projects", "experience", "company", "thing",
+    }
+)
+# "in the X as a Product Manager" / "at Currently as a Product Manager": a slot glued in front of the role.
+_AWKWARD_SLOT = re.compile(
+    r"\b(?:in|at)\s+(?:the\s+)?(?:[A-Za-z0-9][\w'+.-]*\s+){1,6}as an?\s+",
+    re.IGNORECASE,
+)
+_TEMPORAL_PLACE = re.compile(
+    r"\b(?:at|in|from)\s+(?:the\s+)?(?:"
+    + "|".join(sorted(_TEMPORAL_WORDS, key=len, reverse=True))
+    + r")\b",
+    re.IGNORECASE,
+)
+_CATEGORY_CUES = {
+    "problem_solving": re.compile(r"\b(problem|unclear|tradeoff|option|approach|constraint|choose|chose|decide|decided)\b", re.I),
+    "communication": re.compile(r"\b(explain|explaining|explained|align|aligned|persuad|communicat|convince|convinced|message|audience|present|presented)\b", re.I),
+    "role_knowledge": re.compile(r"\b(measure|measured|metric|result|impact|outcome|knew|judgment|bar)\b", re.I),
+    "ownership": re.compile(r"\b(personally|owned|ownership|your decision|you decide|you decided)\b", re.I),
+    "collaboration": re.compile(r"\b(disagree|disagreement|collaborat|depended|together|partnered|stakeholder)\b", re.I),
+}
+_FEW_SHOT_BY_DIMENSION = {
+    "problem_solving": "What unclear problem did you decide to solve first in the checkout rewrite?",
+    "communication": "How did you explain the AI Fluency Score to a team that had not used it?",
+    "role_knowledge": "How did you measure the impact of the AI Fluency Score at HackerRank?",
+    "ownership": "What did you personally decide when the notifications launch slipped?",
+    "collaboration": "Where did you disagree with engineering about the scope of the AI Fluency Score?",
+}
+_JUDGE_FORMAT = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "question_judge",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "acceptable": {"type": "boolean"},
+                "natural": {"type": "boolean"},
+                "category_fit": {"type": "boolean"},
+                "reason": {"type": "string"},
+            },
+            "required": ["acceptable", "natural", "category_fit", "reason"],
+        },
+    },
+}
+
+
+class ResumeEntity:
+    """A checked company, project, or metric. Names, dates, and headings never qualify."""
+
+    def __init__(self, text: str, kind: str):
+        self.text = text
+        self.kind = kind
+
+
+def candidate_name_from_resume(text: str) -> str:
+    """A personal name line, including initials such as 'Abhilash N L'. A one-word line is a company, not a name."""
+    for line in (text or "").splitlines():
+        raw = line.strip()
+        if re.fullmatch(r"[A-Z][a-z]+(?:\s+[A-Z]\.?)(?:\s+(?:[A-Z][a-z]+|[A-Z]\.?)){0,3}", raw):
+            return raw
+        if re.fullmatch(r"[A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,3}", raw):
+            return raw
+    return ""
+
+
+def _name_tokens(name: str) -> set:
+    return {token.lower() for token in re.findall(r"[A-Za-z]{3,}", name or "")}
+
+
+def _entity_ok(text: str, kind: str, name_tokens: set) -> bool:
+    words = re.findall(r"[A-Za-z][A-Za-z0-9'+-]*", text or "")
+    if not words:
+        return False
+    if any(word.lower() in name_tokens for word in words):
+        return False
+    if any(word.lower() in _TEMPORAL_WORDS for word in words):
+        return False
+    if words[-1].lower() in _BARE_VERBS or words[-1].lower() in _LEADING_VERBS:
+        return False
+    lowered = " ".join(word.lower() for word in words)
+    if lowered in _SECTION_HEADINGS or lowered.startswith(("relevant experience", "work experience")):
+        return False
+    if kind == "company":
+        if not words[0][:1].isupper() or len(words) > 3:
+            return False
+        if all(word.lower() in _ROLE_WORDS or word.lower() in _GENERIC_ENTITY_NOUNS or word.lower() in {"job", "title"} for word in words):
+            return False
+        return True
+    if kind == "project":
+        content = [word for word in words if word.lower() not in {"the", "a", "an"}]
+        if len(content) < 2:
+            return False
+        if all(word.lower() in _ROLE_WORDS or word.lower() in _GENERIC_ENTITY_NOUNS or word.lower() in {"job", "title", "ai"} for word in content):
+            return False
+        if content[-1].lower() in {"agent", "agents", "product", "platform", "tool"} and content[0].lower() == "ai" and len(content) < 3:
+            return False
+        return True
+    if kind == "metric":
+        return bool(re.search(r"\d", text or ""))
+    return False
+
+
+def extract_entities(resume: str, jd: str = "", candidate_name: str = "") -> List[ResumeEntity]:
+    """Companies, projects, and metrics. The candidate's name, dates, and headings are dropped."""
+    name_tokens = _name_tokens(candidate_name or candidate_name_from_resume(resume))
+    found: List[ResumeEntity] = []
+    seen = set()
+
+    def add(text: str, kind: str) -> None:
+        cleaned = " ".join((text or "").split()).strip(" -–—:,.")
+        key = (kind, cleaned.lower())
+        if not cleaned or key in seen or not _entity_ok(cleaned, kind, name_tokens):
+            return
+        seen.add(key)
+        found.append(ResumeEntity(cleaned, kind))
+
+    for line in f"{resume or ''}\n{jd or ''}".splitlines():
+        raw = line.strip(" \t-•*")
+        if not raw or "@" in raw:
+            continue
+        heading = re.sub(r"[^a-z ]", "", raw.lower()).strip()
+        if heading in _SECTION_HEADINGS:
+            continue
+        first = re.sub(r"[^A-Za-z]", "", raw.split()[0])
+        if first.lower() in _TEMPORAL_WORDS:
+            continue
+        label = raw.split(":", 1)[0].strip().lower()
+        if ":" in raw and label in {"job title", "title", "company", "name", "email", "role", "location"}:
+            continue
+        if re.fullmatch(r"[A-Z][A-Za-z0-9]+(?:\s+[A-Z][A-Za-z0-9]+){0,2}", raw) and not raw.endswith("."):
+            add(raw, "company")
+        for match in re.finditer(r"\b([A-Z][A-Za-z0-9]+(?:\s+[A-Z][A-Za-z0-9]+){1,4})\b", raw):
+            span = match.group(1)
+            words = span.split()
+            if words and words[0].lower() in _LEADING_VERBS:
+                span = " ".join(words[1:])
+            add(span, "project")
+        if (
+            not raw.endswith(".")
+            and 3 <= len(raw.split()) <= 6
+            and raw.split()[0].lower() not in _LEADING_VERBS
+            and not any(word.lower() in _TEMPORAL_WORDS for word in raw.split())
+        ):
+            add(raw, "project")
+        for match in re.finditer(r"\b(\d+(?:\.\d+)?%\s+[A-Za-z-]+(?:\s+[A-Za-z-]+){0,4})", raw):
+            add(match.group(1), "metric")
+        for match in re.finditer(r"(\$\d+(?:\.\d+)?\s*(?:[kKmMbB]|million|billion|thousand))\b", raw):
+            add(match.group(1), "metric")
+    return found
+
+
+def entity_brief(entities: List[ResumeEntity]) -> str:
+    if not entities:
+        return "Verified entities: none. Do not invent a company, product, or metric."
+    lines = "\n".join(f"- {item.kind}: {item.text}" for item in entities[:8])
+    return (
+        "Verified entities. Mention at most one, and only by writing a normal sentence around it. "
+        "Do not invent any other company, product, or number.\n"
+        f"{lines}"
+    )
+
+
+def question_quality_issues(
+    text: str,
+    sources: str = "",
+    dimension: str = "",
+    candidate_name: str = "",
+) -> List[str]:
     """Reasons a question should not be shown. An empty list means it can be asked."""
     cleaned = " ".join((text or "").split())
     issues = []
@@ -1743,13 +1933,30 @@ def question_quality_issues(text: str, sources: str = "") -> List[str]:
         issues.append("section_header")
     if _UNGRAMMATICAL_SLOT.search(cleaned):
         issues.append("ungrammatical_phrase")
+    if _AWKWARD_SLOT.search(cleaned):
+        issues.append("awkward_slot")
+    if _TEMPORAL_PLACE.search(cleaned):
+        issues.append("temporal_entity")
     if _lowercased_proper_noun(cleaned, sources):
         issues.append("lowercased_name")
+    name = candidate_name or candidate_name_from_resume(sources)
+    for token in _name_tokens(name):
+        if re.search(rf"\b{re.escape(token)}\b", cleaned, re.IGNORECASE):
+            issues.append("candidate_name")
+            break
+    cue = _CATEGORY_CUES.get((dimension or "").strip().lower())
+    if cue and cleaned and not cue.search(cleaned):
+        issues.append("category_fit")
     return issues
 
 
-def is_acceptable_question(text: str, sources: str = "") -> bool:
-    return not question_quality_issues(text, sources)
+def is_acceptable_question(
+    text: str,
+    sources: str = "",
+    dimension: str = "",
+    candidate_name: str = "",
+) -> bool:
+    return not question_quality_issues(text, sources, dimension, candidate_name)
 
 
 def _lowercased_proper_noun(question: str, sources: str) -> str:
@@ -1785,13 +1992,19 @@ def coerce_acceptable_question(
     fallback: str,
     sources: str = "",
     attempts: int = _UNIQUENESS_RETRIES,
+    dimension: str = "",
+    candidate_name: str = "",
 ) -> str:
     """Regenerate a broken question a bounded number of times, then use a clean one."""
     current = " ".join((text or "").split())
-    safe = " ".join((fallback or "").split()) or _generic_question("this role", "")
+    safe = " ".join((fallback or "").split()) or _generic_question("this role", dimension)
 
     def usable(candidate: str) -> bool:
-        return bool(candidate) and is_acceptable_question(candidate, sources) and is_short_question(candidate)
+        return (
+            bool(candidate)
+            and is_acceptable_question(candidate, sources, dimension, candidate_name)
+            and is_short_question(candidate)
+        )
 
     for _ in range(attempts):
         if usable(current):
@@ -1968,24 +2181,13 @@ def fallback_question(
     resume_content: str = "",
     priors: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """One short role-shaped question. A messy resume fragment is left out rather than slotted in."""
+    """Last-resort question. No resume slot: a clean sentence for the category, or nothing."""
     role = (role_label or "this role").strip() or "this role"
+    _ = (resume_content, priors, main_index)
     generic = _generic_question(role, dimension)
-    clause = _anchor_clause(_anchor_for(resume_content, main_index, priors or []))
-    prompted = {
-        "problem_solving": f"What unclear problem did you choose to solve{clause} as a {role}?",
-        "communication": f"How did you explain a difficult point outside your team{clause} as a {role}?",
-        "role_knowledge": f"What result{clause} best matches your work as a {role}?",
-        "ownership": f"What did you personally decide{clause} as a {role}?",
-        "collaboration": f"Where did you disagree with someone you depended on{clause} as a {role}?",
-    }
-    text = prompted.get(dimension) or f"What choice from your background{clause} fits this {role} work?"
-    if (
-        not clause
-        or not is_acceptable_question(text, resume_content)
-        or not is_short_question(text)
-    ):
-        text = generic
+    text = generic
+    if not is_acceptable_question(text, resume_content, dimension, candidate_name_from_resume(resume_content)) or not is_short_question(text):
+        text = _generic_question("this role", dimension)
     return {
         "question_text": text,
         "question_type": dimension,
@@ -2114,6 +2316,49 @@ def _role_is_non_technical(role: str) -> bool:
     return family not in TECHNICAL_ROLES
 
 
+def judge_question_with_model(text: str, dimension: str, role: str) -> Optional[bool]:
+    """False when the model rejects the question. None when the judge was not consulted."""
+    if ai_stub_enabled() or not GROQ_API_KEY or not (text or "").strip():
+        return None
+    cue = {
+        "communication": "It must ask how they explained, aligned, or persuaded.",
+        "problem_solving": "It must ask how they framed or chose an approach to an unclear problem.",
+        "role_knowledge": "It must ask how they knew the work met the bar, including a result or measure.",
+        "ownership": "It must ask what they personally decided or delivered.",
+        "collaboration": "It must ask how they worked through a disagreement or a dependency.",
+    }.get(dimension, "It must match its category.")
+    try:
+        raw = complete_chat(
+            [
+                {
+                    "role": "system",
+                    "content": "You judge one interview question. Return JSON only.",
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"Role: {role}. Category: {dimension}. {cue}\n"
+                        "Reject the question when the grammar is broken, it sounds like a template with a fragment "
+                        "stuffed in, it names the candidate, it treats Currently or a month as a company, "
+                        "or it does not fit the category.\n"
+                        "Set acceptable to false unless natural and category_fit are both true.\n"
+                        f"Question: {text}"
+                    ),
+                },
+            ],
+            max_completion_tokens=200,
+            temperature=0,
+            response_format=_JUDGE_FORMAT,
+        )
+        data = _try_json(raw) or {}
+        if "acceptable" not in data:
+            return None
+        return bool(data.get("acceptable") and data.get("natural", True) and data.get("category_fit", True))
+    except Exception as exc:
+        logger.error("Question judge failed: %s", exc)
+        return None
+
+
 def _llm_repair(text: str, *, role: str, dimension: str, technical_rule: str, resume: str) -> str:
     """Ask once for a grammatical rewrite. An empty string means the caller should fall back."""
     try:
@@ -2187,6 +2432,9 @@ def shape_question_text(
         if not is_short_question(unique):
             reason = "length_or_overlap"
             result = fallback
+        elif _role_is_non_technical(role) and is_coding_question(unique):
+            reason = "coding_for_non_tech"
+            result = fallback if not is_coding_question(fallback) else fallback_question(role, dimension, main_index, "", priors)["question_text"]
         else:
             def repair(current: str) -> str:
                 return _llm_repair(
@@ -2197,7 +2445,14 @@ def shape_question_text(
                     resume=resume,
                 )
 
-            repaired = coerce_acceptable_question(unique, repair, fallback, context)
+            repaired = coerce_acceptable_question(
+                unique,
+                repair,
+                fallback,
+                context,
+                dimension=dimension,
+                candidate_name=candidate_name_from_resume(resume),
+            )
             if repaired != unique and repaired == fallback:
                 reason = "quality"
             result = repaired
@@ -2205,11 +2460,20 @@ def shape_question_text(
         reason = "coding_for_non_tech"
         safe = fallback if not is_coding_question(fallback) else fallback_question(role, dimension, main_index, "", priors)["question_text"]
         result = safe
-    if not is_acceptable_question(result, context):
+    spoken_name = candidate_name_from_resume(resume)
+    if not is_acceptable_question(result, context, dimension, spoken_name):
         generic = _generic_question(role, dimension)
-        result = generic if is_acceptable_question(generic, context) else fallback
+        result = generic if is_acceptable_question(generic, context, dimension, spoken_name) else fallback
         reason = reason or "quality"
-    if result == fallback or reason in {"coding_for_non_tech", "quality"}:
+    if (
+        use_model
+        and reason not in {"coding_for_non_tech", "no_model_text", "length_or_overlap"}
+        and result != _generic_question(role, dimension)
+        and judge_question_with_model(result, dimension, role) is False
+    ):
+        result = _generic_question(role, dimension)
+        reason = "judge"
+    if result == fallback or reason in {"coding_for_non_tech", "quality", "judge"}:
         if reason is None:
             reason = "replaced_with_fallback"
         logger.info("Question fallback reason=%s dimension=%s index=%s", reason, dimension, main_index)
@@ -2369,10 +2633,14 @@ def _generate_next_main_question(
                         f"Write only question {main_index} of 5. Its focus is {focus}: {blurb}.\n"
                         "One sentence, at most 25 words, one ask, one question mark.\n"
                         "No second ask, and no \"and how\", \"and what\", or \"and why\".\n"
-                        "A brief resume anchor is fine (\"At HackerRank you built the AI Fluency Score.\"). "
-                        "Do not restate the resume in a preamble.\n"
-                        "Each resume project, result, or phrase may be used at most once across the 5 questions.\n"
-                        "Do not reuse an anchor or closely paraphrase any question already asked.\n"
+                        "Write the whole question yourself. Do not fill a template and do not write "
+                        "\"in the <fragment> as a <role>\".\n"
+                        f"A good {dimension} question sounds like: {_FEW_SHOT_BY_DIMENSION.get(dimension, '')}\n"
+                        "A communication question asks how they explained, aligned, or persuaded. "
+                        "Do not ask a metrics question for communication.\n"
+                        "Never mention the candidate's name. Never use Currently, Present, Now, or a month as a place.\n"
+                        f"{entity_brief(extract_entities(resume_content, jd_content))}\n"
+                        "Do not reuse a phrase already asked.\n"
                         "Do not ask a generic question such as 'tell me about yourself' or 'what is your greatest weakness'.\n"
                         f"{_QUESTION_LANGUAGE_RULES}\n"
                         f"Role: {plan['role_label']}.\n"
@@ -2425,7 +2693,8 @@ def _generate_next_main_question(
         )
     chosen["fallback"] = bool(fallback_used) or chosen["question_text"] == shaped["question_text"]
     sources = "\n".join(part for part in (resume_content, jd_content) if part)
-    if not is_acceptable_question(chosen["question_text"], sources):
+    spoken_name = candidate_name_from_resume(resume_content)
+    if not is_acceptable_question(chosen["question_text"], sources, dimension, spoken_name):
         chosen["question_text"] = shaped["question_text"]
         chosen["fallback"] = True
     summary = observability.summarize_llm(observability.llm_since(mark), prompt_version=PROMPT_VERSION)

@@ -61,7 +61,7 @@ class FeedbackTests(unittest.TestCase):
         interview_id, body, response = self._answered_interview()
         self.assertEqual(response["model"], "stub")
         self.assertEqual(response["cost_usd"], 0)
-        self.assertEqual(response["prompt_version"], "rubric-v1.5")
+        self.assertEqual(response["prompt_version"], "rubric-v1.6")
         self.assertIn("measured result", response["score_reason"].lower())
         self.assertNotEqual(response["score_reason"], response["evidence"])
         self.assertIsNone(response["fallback_used"])
